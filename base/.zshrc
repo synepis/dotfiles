@@ -138,6 +138,10 @@ export PATH=$PATH:/usr/local/go/bin
 
 # Zig
 export PATH=$PATH:"$HOME/sdk/zig-x86_64-linux-0.16.0/"
+export ZIG_LOCAL_CACHE_DIR="$HOME/.cache/zig-local"
+
+# Python
+export PYTHONPYCACHEPREFIX="$HOME/.cache/pycache"
 
 # Custom for this computer
 source ~/.zshrc_local

@@ -840,19 +840,21 @@ function M.generic_select(items, opts)
 end
 
 function M.ui_select(items, opts, on_choice)
-	local format_label = opts.format_label or tostring
+	opts = opts or {}
+	local format_item = opts.format_item or tostring
 
 	local internal_items = {}
 	for idx, item in ipairs(items) do
+		local label = format_item(item):gsub("\n", " ")
 		table.insert(internal_items, {
 			id = idx,
-			label = format_label(item),
+			label = label,
 			original_item = item,
 		})
 	end
 
 	I.start_picker({
-		prompt = "Choose an option",
+		prompt = opts.prompt or "Choose an option",
 		input_position = "top",
 		preview_position = "none",
 		find_items = function(_, callback)
@@ -861,7 +863,18 @@ function M.ui_select(items, opts, on_choice)
 		filter_items = function(filtered, query, callback)
 			callback(I.filter_fuzzy_match(filtered, query))
 		end,
-		on_choice = on_choice,
+		on_action = {
+			["<CR>"] = function(selected)
+				local item = selected[1]
+				if item then
+					-- schedule so the picker window is closed before the action runs
+					vim.schedule(function()
+						on_choice(item.original_item, item.id)
+					end)
+				end
+				return true
+			end,
+		},
 	})
 end
 

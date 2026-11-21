@@ -25,6 +25,8 @@ vim.o.updatetime = 250
 vim.o.timeoutlen = 300
 vim.o.splitright = true
 vim.o.splitbelow = true
+vim.opt.title = true
+vim.opt.titlestring = "%{fnamemodify(getcwd(), ':t')}"
 
 vim.o.inccommand = "nosplit"
 
@@ -250,6 +252,33 @@ vim.pack.add({
 	{ src = "https://github.com/mfussenegger/nvim-dap" },
 	{ src = "https://github.com/igorlfs/nvim-dap-view", version = vim.version.range("1.*") },
 	{ src = "https://github.com/nvim-treesitter/nvim-treesitter", version = "main" },
+	{ src = "https://github.com/MeanderingProgrammer/render-markdown.nvim" },
+})
+
+-- Markdown --
+local function set_markdown_heading_colors()
+	local headings = {
+		{ fg = "#FF5D62", bg = "#4c2b34" }, -- H1 peachRed
+		{ fg = "#FFA066", bg = "#4c3934" }, -- H2 surimiOrange
+		{ fg = "#E6C384", bg = "#47403a" }, -- H3 carpYellow
+		{ fg = "#98BB6C", bg = "#373e36" }, -- H4 springGreen
+		{ fg = "#7E9CD8", bg = "#32384b" }, -- H5 crystalBlue
+		{ fg = "#957FB8", bg = "#373245" }, -- H6 oniViolet
+	}
+	for i, c in ipairs(headings) do
+		vim.api.nvim_set_hl(0, "RenderMarkdownH" .. i, { fg = c.fg, bold = true })
+		vim.api.nvim_set_hl(0, "RenderMarkdownH" .. i .. "Bg", { fg = c.fg, bg = c.bg, bold = true })
+	end
+end
+
+set_markdown_heading_colors()
+
+-- re-apply after any :colorscheme change, which clears custom highlights
+vim.api.nvim_create_autocmd("ColorScheme", { callback = set_markdown_heading_colors })
+
+require("render-markdown").setup({
+    render_modes = true,
+	heading = { position = "inline", border = true },
 })
 
 -- Treesitter
@@ -381,43 +410,8 @@ vim.api.nvim_create_autocmd("LspAttach", {
 	callback = function(args)
 		local opts = { buffer = args.buf }
 
-		-- local picker = require("custom.picker")
-		--
-		-- vim.keymap.set("n", "gd", picker.find_definitions, opts)
-		-- vim.keymap.set("n", "gi", picker.find_implementations, opts)
-		-- The most robust way to register it in your LspAttach:
-		--
-		-- vim.keymap.set("n", "gD", function()
-		--  print("Do nothing")
-		-- end, opts)
-		-- vim.keymap.set("n", "gD", "<cmd>lua require('custom.picker').find_declarations()<CR>", {
-		--  buffer = args.buf,
-		--  silent = true,
-		--  noremap = true,
-		-- })
-		-- local has_fzf, fzf = pcall(require, "fzf-lua")
-		-- if has_fzf then
-		--  vim.keymap.set("n", "gd", function()
-		--      fzf.lsp_definitions()
-		--  end, opts)
-		--  vim.keymap.set("n", "gi", function()
-		--      fzf.lsp_implementations()
-		--  end, opts)
-		--  vim.keymap.set("n", "gD", function()
-		--      fzf.lsp_declarations()
-		--  end, opts)
-		--  vim.keymap.set("n", "gt", function()
-		--      fzf.lsp_typedefs()
-		--  end, opts)
-		--
-		--  -- vim.keymap.set("n", "<leader>ca", function()
-		--  --  fzf.lsp_code_actions()
-		--  -- end, opts)
-		-- end
-
-		-- Standard way to map code actions in Neovim 0.7+
 		vim.keymap.set("n", "<leader>ca", vim.lsp.buf.code_action, {
-			buffer = true, -- Set it for the current buffer only (ideally inside an LSP attach event)
+			buffer = true,
 			desc = "LSP Code Actions (via custom picker)",
 		})
 		vim.keymap.set("n", "gh", vim.lsp.buf.hover, opts)
@@ -461,53 +455,32 @@ vim.lsp.config("clangd", {
 })
 vim.lsp.enable("clangd")
 
--- LSP: Python (pyright)
-vim.lsp.config("pyright", {
-	cmd = { mason_bin .. "pyright-langserver", "--stdio" },
+-- LSP: Python (pyrefly + ruff)
+vim.lsp.config("pyrefly", {
+	cmd = { "pyrefly", "lsp" },
 	filetypes = { "python" },
-	root_markers = { ".git", "pyproject.toml", "setup.py", "requirements.txt" },
-	capabilities = blink.get_lsp_capabilities(),
-	settings = {
-		python = {
-			analysis = {
-				autoSearchPaths = true,
-				useLibraryCodeForTypes = true,
-				diagnosticMode = "openFilesOnly", -- or "workspace"
-				typeCheckingMode = "standard", -- "off" by default, set to "standard" or "strict" for error highlights!
-			},
-		},
-	},
-	handlers = {
-		-- Override the default rename handler to remove the `annotationId` from edits.
-		--
-		-- Pyright is being non-compliant here by returning `annotationId` in the edits, but not
-		-- populating the `changeAnnotations` field in the `WorkspaceEdit`. This causes Neovim to
-		-- throw an error when applying the workspace edit.
-		--
-		-- See:
-		-- - https://github.com/neovim/neovim/issues/34731
-		-- - https://github.com/microsoft/pyright/issues/10671
-		[vim.lsp.protocol.Methods.textDocument_rename] = function(err, result, ctx)
-			if err then
-				vim.notify("Pyright rename failed: " .. err.message, vim.log.levels.ERROR)
-				return
-			end
-
-			---@cast result lsp.WorkspaceEdit
-			for _, change in ipairs(result.documentChanges or {}) do
-				for _, edit in ipairs(change.edits or {}) do
-					if edit.annotationId then
-						edit.annotationId = nil
-					end
-				end
-			end
-
-			local client = assert(vim.lsp.get_client_by_id(ctx.client_id))
-			vim.lsp.util.apply_workspace_edit(result, client.offset_encoding)
-		end,
-	},
+	root_markers = { "pyrefly.toml", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", ".git" },
 })
-vim.lsp.enable("pyright")
+
+vim.lsp.config("ruff", {
+	cmd = { "ruff", "server" },
+	filetypes = { "python" },
+	root_markers = { "pyproject.toml", "ruff.toml", ".ruff.toml", ".git" },
+	init_options = {},
+	on_attach = function(client)
+		-- let pyrefly handle hover
+		client.server_capabilities.hoverProvider = false
+	end,
+})
+
+vim.lsp.enable({ "pyrefly", "ruff" })
+
+-- vim.api.nvim_create_autocmd("BufWritePre", {
+-- 	pattern = "*.py",
+-- 	callback = function(args)
+-- 		vim.lsp.buf.format({ bufnr = args.buf, name = "ruff" })
+-- 	end,
+-- })
 
 -- LSP: Zig (zls)
 vim.lsp.config("zls", {
@@ -757,6 +730,17 @@ map("n", "<leader>dh", function()
 	require("dap.ui.widgets").hover()
 end, "Hover Variable Value")
 
+-- scopes (locals) in a sidebar
+local widgets = require("dap.ui.widgets")
+vim.keymap.set("n", "<leader>ds", function()
+	widgets.sidebar(widgets.scopes).open()
+end)
+
+-- call stack in a float; <CR> on a frame jumps to it
+vim.keymap.set("n", "<leader>df", function()
+	widgets.centered_float(widgets.frames)
+end)
+
 -- local dapui = require("dapui")
 -- map("n", "<leader>du", dapui.toggle, "[D]ebug [U]I Toggle")
 
@@ -788,6 +772,48 @@ dap.configurations.python = {
 	},
 }
 
+dap.adapters.lldb = {
+	type = "executable",
+	command = "lldb-dap", -- called lldb-vscode on older LLVM versions
+	name = "lldb",
+}
+
+local function test_name_at_cursor()
+	local line_nr = vim.fn.search([[^\s*test\s\+"]], "bnW")
+	if line_nr == 0 then
+		print("No test found!")
+		return nil
+	end
+	return vim.fn.getline(line_nr):match('test%s+"(.-)"')
+end
+
+dap.configurations.zig = {
+	{
+		name = "Debug Zig test",
+		type = "lldb",
+		request = "launch",
+		cwd = "${workspaceFolder}",
+		stopOnEntry = false,
+		program = function()
+			local file = vim.fn.expand("%:p")
+			local out = vim.fn.getcwd() .. "/zig-out/dap-test"
+			local filter = test_name_at_cursor() or vim.fn.input("Test filter: ")
+
+			local cmd = { "zig", "test", file, "--test-no-exec", "-fllvm", "-femit-bin=" .. out }
+			if filter ~= "" then
+				vim.list_extend(cmd, { "--test-filter", filter })
+			end
+
+			local res = vim.system(cmd, { text = true }):wait()
+			if res.code ~= 0 then
+				vim.notify(res.stderr, vim.log.levels.ERROR)
+				return dap.ABORT
+			end
+			return out
+		end,
+	},
+}
+
 -- Jumper: hop.nivm
 local hop = require("hop")
 local hop_treesitter = require("hop-treesitter")
@@ -806,7 +832,8 @@ local function hop_word_pattern()
 				hop.hint_lines()
 			end
 		end,
-	}, "\\v[a-z]+|[A-Z]+|[A-Z][A-Z]+|[A-Z][a-z]+|[0-9][0-9\\.]+")
+		-- }, "\\v[a-z]+|[A-Z]+|[A-Z][A-Z]+|[A-Z][a-z]+|[0-9][0-9\\.]+")
+	}, "\\v\\u\\l+|\\u+(\\l)@!|\\l+|\\d[0-9.]*")
 end
 
 local function hop_word_or_line_or_node()
@@ -861,12 +888,16 @@ vim.keymap.set({ "n", "v", "o" }, ";", hop_word_or_line_or_node, { desc = "Hop W
 -- vim.keymap.set({ "n", "v", "o" }, "<leader>;n", hop_treesitter.hint_nodes, { desc = "Hop Node" })
 
 -- Floating terminal (custom)
-require("custom.floaterm").setup()
+local floaterm = require("custom.floaterm")
+floaterm.setup()
 
 vim.keymap.set({ "n", "t" }, "<leader>wt", "<cmd>FloaTermToggle<CR>", { desc = "Toggle [W]indow [T]erminal" })
 vim.keymap.set({ "n", "t" }, "<C-Space>", "<cmd>FloaTermToggle<CR>", { desc = "Toggle [W]indow [T]erminal" })
 vim.keymap.set({ "t" }, "<leader>q", "<cmd>close<CR>", { desc = "Quit window in terminal mode" })
 vim.keymap.set({ "n" }, "<leader>fq", "<cmd>FloaTermQuickfix<CR>", { desc = "[F]ind [Q]uickfix" })
+vim.keymap.set({ "n" }, "<leader>rr", function()
+	floaterm.send_cmd_to_terminal("!!")
+end, { desc = "Rerun last command in terminal" })
 
 -- Text Objects
 -- local text_objects = require("custom.text_objects")
@@ -906,6 +937,7 @@ local function load_picker_plugin()
 	local status, picker = pcall(require, "custom.picker")
 	if status then
 		picker.setup()
+		vim.ui.select = picker.ui_select
 		vim.keymap.set("n", "<leader>ft", function()
 			require("custom.picker").ui_select({
 				"Apples",
