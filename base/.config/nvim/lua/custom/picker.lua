@@ -346,7 +346,6 @@ function I.accept_selection(action)
 		vim.cmd("stopinsert")
 		I.close_picker()
 	elseif should_refresh then
-		debug_log("About to refresh")
 		I.run_search() -- We refresh if any action was made
 	end
 end
@@ -964,7 +963,6 @@ function M.find_buffers()
 						end
 					end
 				end
-				debug_log("deleted buffers")
 				return false -- keep the picker open
 			end,
 		},
@@ -1226,7 +1224,6 @@ function M.find_diagnostics()
 		format_opts = { show_file = true, show_row = true, show_col = true },
 		on_action = {
 			["<CR>"] = function(items)
-				debug_log(items)
 				I.open_first_item(items)
 				return true
 			end,
@@ -1246,7 +1243,6 @@ function I.make_lsp_request(method, bufnr, callback)
 	}
 
 	vim.lsp.buf_request(bufnr, method, params, function(err, result, _, _)
-		debug_log("Found: " .. vim.inspect(result))
 		if err or not result or vim.tbl_isempty(result) then
 			callback({})
 			return

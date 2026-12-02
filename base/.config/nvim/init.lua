@@ -3,7 +3,7 @@ vim.g.maplocalleader = " "
 
 vim.g.have_nerd_font = true
 
--- [[ Basic options ]] --
+-- [[ Options ]] --
 vim.o.tabstop = 4
 vim.o.shiftwidth = 4
 vim.o.expandtab = true
@@ -16,134 +16,104 @@ vim.o.showmode = false
 vim.o.undofile = true
 vim.o.signcolumn = "yes"
 vim.o.winborder = "rounded"
+vim.o.termguicolors = true
+vim.o.showtabline = 2
+vim.o.confirm = true
 
 -- Case-insensitive searching UNLESS \C or one or more capital letters in the search term
 vim.o.ignorecase = true
 vim.o.smartcase = true
+vim.o.inccommand = "nosplit"
 
 vim.o.updatetime = 250
 vim.o.timeoutlen = 300
 vim.o.splitright = true
 vim.o.splitbelow = true
-vim.opt.title = true
-vim.opt.titlestring = "%{fnamemodify(getcwd(), ':t')}"
-
-vim.o.inccommand = "nosplit"
+vim.o.title = true
+vim.o.titlestring = "%{fnamemodify(getcwd(), ':t')}"
 
 vim.o.cursorline = true
 vim.o.scrolloff = 10
 
-vim.o.confirm = true
+-- Treesitter folds, everything open by default
+vim.o.foldmethod = "expr"
+vim.o.foldexpr = "v:lua.vim.treesitter.foldexpr()"
+vim.o.foldlevel = 99
 
-vim.opt.termguicolors = true
-
-vim.o.showtabline = 2
-
--- Quick replace
-vim.keymap.set("n", "R", [[:%s/\<<C-r><C-w>\>/]], { desc = "Search and replace word under cursor" })
-
--- Enable code folding
-vim.opt.foldmethod = "expr"
-vim.opt.foldexpr = "v:lua.vim.treesitter.foldexpr()"
-vim.opt.foldlevel = 99
-
--- Sync clipboard between OS and Neovim.
+-- Sync clipboard between OS and Neovim (scheduled: the provider is slow to load)
 vim.schedule(function()
 	vim.o.clipboard = "unnamedplus"
 end)
 
--- Clear highlights on search when pressing <Esc> in normal mode
-vim.keymap.set("n", "<Esc>", "<cmd>nohlsearch<CR>")
-
--- Easier escape
-vim.keymap.set("i", "jk", "<Esc>", { noremap = true, silent = true })
-
--- Easier escape from terminal mode
-vim.keymap.set("t", "<Space><Esc>", [[<C-\><C-n>]], { desc = "Exit terminal mode" })
-
--- Navigation.
-vim.keymap.set({ "n", "v", "o" }, "H", "0", { noremap = true, silent = true })
-vim.keymap.set({ "n", "v", "o" }, "L", "$", { noremap = true, silent = true })
-vim.keymap.set({ "n", "v", "o" }, "J", "<C-d>", { noremap = true, silent = true })
-vim.keymap.set({ "n", "v", "o" }, "K", "<C-u>", { noremap = true, silent = true })
-
--- Remap joining lines (due to navigation using J)
-vim.keymap.set({ "n", "v", "o" }, "M", "J", { noremap = true, silent = true })
-
--- Mouse horizontal scroll
-vim.keymap.set("n", "<S-ScrollWheelDown>", "3zl", { noremap = true, silent = true })
-vim.keymap.set("n", "<S-ScrollWheelUp>", "3zh", { noremap = true, silent = true })
-
--- Mouse horizontal scroll
-vim.keymap.set("n", "<S-ScrollWheelDown>", "3zl", { noremap = true, silent = true })
-vim.keymap.set("n", "<S-ScrollWheelUp>", "3zh", { noremap = true, silent = true })
-
--- Window movements --
-vim.keymap.set({ "n", "v" }, "<leader>wh", "<C-w>h", { noremap = true, silent = true })
-vim.keymap.set({ "n", "v" }, "<leader>wj", "<C-w>j", { noremap = true, silent = true })
-vim.keymap.set({ "n", "v" }, "<leader>wk", "<C-w>k", { noremap = true, silent = true })
-vim.keymap.set({ "n", "v" }, "<leader>wl", "<C-w>l", { noremap = true, silent = true })
-
--- Nicer indenting
-vim.keymap.set("v", ">", ">gv")
-vim.keymap.set("v", "<", "<gv")
-
--- Easier save and quit
-vim.keymap.set({ "n", "v" }, "<leader>q", ":q<CR>")
-vim.keymap.set({ "n", "v" }, "<leader>Q", ":q!<CR>")
-vim.keymap.set({ "n", "v" }, "<leader>ww", ":w<CR>")
-vim.keymap.set({ "n", "v" }, "<leader>wa", ":wa<CR>")
-vim.keymap.set({ "n", "v" }, "<leader>wq", ":wq<CR>")
-
--- Switch between alternate buffers (two most recent)
-vim.keymap.set({ "n", "v" }, "<leader>a", "<C-^>")
-
--- Ensure pasting doesn't replace the clipboard
-vim.keymap.set("x", "p", [["_dP]])
-
--- More natual re-do
-vim.keymap.set("n", "U", "<C-r>")
-
--- Windows exchange/swap
-vim.keymap.set({ "n", "v" }, "<leader>wx", "<C-w>x")
-
--- Easier bdelete
-vim.keymap.set({ "n", "v" }, "<leader>x", ":bdelete<CR>")
-
--- Enable the new VIM UI and hide the command line when not in use
+-- Enable the new UI and hide the command line when not in use
 -- require("vim._core.ui2").enable()
--- vim.opt.cmdheight = 0
+-- vim.o.cmdheight = 0
 
--- Custom winbar
--- function _G.custom_winbar()
--- 	local filename = vim.fn.expand("%:t")
--- 	local modified = vim.bo.modified and "[+]" or ""
---
--- 	local hl = ""
--- 	if vim.api.nvim_get_current_win() == tonumber(vim.g.actual_curwin) then
--- 		hl = "%#StatulLine#"
--- 	else
--- 		hl = "%#StatusLineNC#"
--- 	end
---
--- 	return hl .. " %f" .. modified .. "%*" -- %t is filename, %* resets the highlight
--- end
---
--- vim.opt.winbar = "%{%v:lua.custom_winbar()%}"
+-- [[ Keymaps ]] --
+local map = vim.keymap.set
+local nv = { "n", "v" }
+local nvo = { "n", "v", "o" }
 
--- Window resizing
+-- Quick replace
+map("n", "R", [[:%s/\<<C-r><C-w>\>/]], { desc = "Search and replace word under cursor" })
+
+-- Clear search highlights
+map("n", "<Esc>", "<cmd>nohlsearch<CR>")
+
+-- Escapes
+map("i", "jk", "<Esc>", { silent = true })
+map("t", "<Space><Esc>", [[<C-\><C-n>]], { desc = "Exit terminal mode" })
+
+-- Navigation
+map(nvo, "H", "0", { silent = true })
+map(nvo, "L", "$", { silent = true })
+map(nvo, "J", "<C-d>", { silent = true })
+map(nvo, "K", "<C-u>", { silent = true })
+map(nvo, "M", "J", { silent = true, desc = "Join lines (J is used for navigation)" })
+
+-- Mouse horizontal scroll
+map("n", "<S-ScrollWheelDown>", "3zl", { silent = true })
+map("n", "<S-ScrollWheelUp>", "3zh", { silent = true })
+
+-- Windows
+map(nv, "<leader>wh", "<C-w>h", { silent = true })
+map(nv, "<leader>wj", "<C-w>j", { silent = true })
+map(nv, "<leader>wk", "<C-w>k", { silent = true })
+map(nv, "<leader>wl", "<C-w>l", { silent = true })
+map(nv, "<leader>wx", "<C-w>x", { desc = "Swap windows" })
+
+-- Keep selection when indenting
+map("v", ">", ">gv")
+map("v", "<", "<gv")
+
+-- Save / quit / buffers
+map(nv, "<leader>q", "<cmd>q<CR>")
+map(nv, "<leader>Q", "<cmd>q!<CR>")
+map(nv, "<leader>ww", "<cmd>w<CR>")
+map(nv, "<leader>wa", "<cmd>wa<CR>")
+map(nv, "<leader>wq", "<cmd>wq<CR>")
+map(nv, "<leader>x", "<cmd>bdelete<CR>")
+map(nv, "<leader>a", "<C-^>", { desc = "Alternate buffer" })
+
+-- Pasting over a selection doesn't replace the clipboard
+map("x", "p", [["_dP]])
+
+-- More natural redo
+map("n", "U", "<C-r>")
+
+map("n", "<leader>rs", "<cmd>source %<CR>", { desc = "Source this file" })
+
+-- Window resizing mode: hjkl resize (HJKL by 20), any other key exits
 local function resize_mode()
 	local winnr = vim.fn.winnr()
-	local windows = vim.api.nvim_list_wins()
-	local is_last_col = vim.fn.winnr("l") == winnr and #windows > 1
-	local is_last_row = vim.fn.winnr("j") == winnr and #windows > 1
+	local multiple = #vim.api.nvim_list_wins() > 1
+	local is_last_col = multiple and vim.fn.winnr("l") == winnr
+	local is_last_row = multiple and vim.fn.winnr("j") == winnr
 
-	-- highligh the resizing window
 	vim.api.nvim_set_hl(0, "ResizeModeActive", { bg = "#395075" })
 
 	local current_win = vim.api.nvim_get_current_win()
 	local original_winhl = vim.wo[current_win].winhighlight
-
 	local new_winhl = "Normal:ResizeModeActive"
 	if original_winhl ~= "" then
 		new_winhl = original_winhl .. "," .. new_winhl
@@ -151,38 +121,20 @@ local function resize_mode()
 	vim.wo[current_win].winhighlight = new_winhl
 	vim.cmd("redraw")
 
-	-- Keybindings for resising
 	while true do
 		local char = vim.fn.getchar()
 		local key = type(char) == "number" and vim.fn.nr2char(char) or char
 		local low_key = string.lower(key)
-
 		local inc = key == low_key and "2" or "20"
 
 		if low_key == "h" then
-			if is_last_col then
-				vim.cmd("vertical resize +" .. inc)
-			else
-				vim.cmd("vertical resize -" .. inc)
-			end
+			vim.cmd("vertical resize " .. (is_last_col and "+" or "-") .. inc)
 		elseif low_key == "l" then
-			if is_last_col then
-				vim.cmd("vertical resize -" .. inc)
-			else
-				vim.cmd("vertical resize +" .. inc)
-			end
+			vim.cmd("vertical resize " .. (is_last_col and "-" or "+") .. inc)
 		elseif low_key == "j" then
-			if is_last_row then
-				vim.cmd("resize -" .. inc)
-			else
-				vim.cmd("resize +" .. inc)
-			end
+			vim.cmd("resize " .. (is_last_row and "-" or "+") .. inc)
 		elseif low_key == "k" then
-			if is_last_row then
-				vim.cmd("resize +" .. inc)
-			else
-				vim.cmd("resize -" .. inc)
-			end
+			vim.cmd("resize " .. (is_last_row and "+" or "-") .. inc)
 		else
 			vim.wo[current_win].winhighlight = original_winhl
 			break
@@ -191,55 +143,55 @@ local function resize_mode()
 	end
 end
 
-vim.keymap.set("n", "<leader>wr", resize_mode, { desc = "Enter window resizing mode" })
+map("n", "<leader>wr", resize_mode, { desc = "Enter window resizing mode" })
 
--- [[ Basic Autocommands ]]
-
--- Highlight when yanking (copying) text
+-- [[ Autocommands ]] --
 vim.api.nvim_create_autocmd("TextYankPost", {
-	desc = "Highlight when yanking (copying) text",
+	desc = "Highlight when yanking text",
 	group = vim.api.nvim_create_augroup("highlight-yank", { clear = true }),
 	callback = function()
 		vim.hl.on_yank()
 	end,
 })
 
--- Automatic split resize on OS window resize
 vim.api.nvim_create_autocmd("VimResized", {
+	desc = "Equalize splits when the OS window resizes",
 	command = "wincmd =",
 })
 
--- Show cursor line only in active window [enable]
+-- Cursor line only in the active window
+local cursorline_group = vim.api.nvim_create_augroup("active_cursorline", { clear = true })
 vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter" }, {
-	group = vim.api.nvim_create_augroup("active_cursorline", { clear = true }),
+	group = cursorline_group,
 	callback = function()
 		vim.opt_local.cursorline = true
 	end,
 })
-
--- Show cursor line only in active window [disable]
 vim.api.nvim_create_autocmd({ "WinLeave", "BufLeave" }, {
-	group = "active_cursorline",
+	group = cursorline_group,
 	callback = function()
 		vim.opt_local.cursorline = false
 	end,
 })
 
--- Force a blinking bar cursor in terminal insert mode
+-- Blinking bar cursor in terminal mode. 'guicursor' is global, so restore it on leave.
+local default_guicursor = vim.o.guicursor
 vim.api.nvim_create_autocmd("TermEnter", {
-	pattern = "term://*",
 	callback = function()
-		vim.opt_local.guicursor =
+		vim.o.guicursor =
 			"n-v-c-sm:block,i-ci-ve:ver25-blinkwait300-blinkoff200-blinkon250-Cursor/lCursor,r-cr-o:hor20"
 	end,
 })
+vim.api.nvim_create_autocmd("TermLeave", {
+	callback = function()
+		vim.o.guicursor = default_guicursor
+	end,
+})
 
--- [[ Plugins ]]
+-- [[ Plugins ]] --
 vim.pack.add({
 	{ src = "https://github.com/rebelot/kanagawa.nvim" },
-	{ src = "https://github.com/mason-org/mason.nvim" },
 	{ src = "https://github.com/stevearc/conform.nvim" },
-	{ src = "https://github.com/ibhagwan/fzf-lua" },
 	{ src = "https://github.com/nvim-tree/nvim-tree.lua" },
 	{ src = "https://github.com/nvim-tree/nvim-web-devicons" },
 	{ src = "https://github.com/smoka7/hop.nvim" },
@@ -250,12 +202,16 @@ vim.pack.add({
 	{ src = "https://github.com/nvim-mini/mini.ai" },
 	{ src = "https://github.com/lewis6991/gitsigns.nvim" },
 	{ src = "https://github.com/mfussenegger/nvim-dap" },
-	{ src = "https://github.com/igorlfs/nvim-dap-view", version = vim.version.range("1.*") },
 	{ src = "https://github.com/nvim-treesitter/nvim-treesitter", version = "main" },
 	{ src = "https://github.com/MeanderingProgrammer/render-markdown.nvim" },
 })
 
--- Markdown --
+-- [[ Color scheme ]] --
+require("kanagawa").setup()
+vim.cmd.colorscheme("kanagawa")
+-- Light theme: vim.cmd.colorscheme("kanagawa-lotus")
+
+-- [[ Markdown ]] --
 local function set_markdown_heading_colors()
 	local headings = {
 		{ fg = "#FF5D62", bg = "#4c2b34" }, -- H1 peachRed
@@ -272,18 +228,17 @@ local function set_markdown_heading_colors()
 end
 
 set_markdown_heading_colors()
-
 -- re-apply after any :colorscheme change, which clears custom highlights
 vim.api.nvim_create_autocmd("ColorScheme", { callback = set_markdown_heading_colors })
 
 require("render-markdown").setup({
-    render_modes = true,
+	render_modes = true,
 	heading = { position = "inline", border = true },
 })
 
--- Treesitter
--- Ensure basic parsers are installed
-local parsers = {
+-- [[ Treesitter ]] --
+local treesitter = require("nvim-treesitter")
+treesitter.install({
 	"bash",
 	"c",
 	"cpp",
@@ -299,67 +254,49 @@ local parsers = {
 	"python",
 	"jinja",
 	"jinja_inline",
-}
-require("nvim-treesitter").install(parsers)
+})
 
 ---@param buf integer
 ---@param language string
 local function treesitter_try_attach(buf, language)
-	-- Check if a parser exists and load it
 	if not vim.treesitter.language.add(language) then
 		return
 	end
-	-- Enable syntax highlighting and other treesitter features
-	local ok, _ = pcall(vim.treesitter.start, buf, language)
-	if not ok then
+	if not pcall(vim.treesitter.start, buf, language) then
 		return
 	end
-
-	-- Enable treesitter based folds
-	-- For more info on folds see `:help folds`
-	-- vim.wo.foldexpr = 'v:lua.vim.treesitter.foldexpr()'
-	-- vim.wo.foldmethod = 'expr'
-
-	-- Check if treesitter indentation is available for this language, and if so enable it
-	-- in case there is no indent query, the indentexpr will fallback to the vim's built in one
-	local has_indent_query = vim.treesitter.query.get(language, "indents") ~= nil
-
-	-- Enable treesitter based indentation
-	if has_indent_query then
-		vim.bo.indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+	-- treesitter indentation if the language has an indent query
+	if vim.treesitter.query.get(language, "indents") ~= nil then
+		vim.bo[buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
 	end
 end
 
-local available_parsers = require("nvim-treesitter").get_available()
+local available_parsers = treesitter.get_available()
 vim.api.nvim_create_autocmd("FileType", {
 	callback = function(args)
-		local buf, filetype = args.buf, args.match
-
-		local language = vim.treesitter.language.get_lang(filetype)
+		local buf = args.buf
+		local language = vim.treesitter.language.get_lang(args.match)
 		if not language then
 			return
 		end
 
-		local installed_parsers = require("nvim-treesitter").get_installed("parsers")
-
-		if vim.tbl_contains(installed_parsers, language) then
-			-- Enable the parser if it is already installed
+		if vim.tbl_contains(treesitter.get_installed("parsers"), language) then
 			treesitter_try_attach(buf, language)
 		elseif vim.tbl_contains(available_parsers, language) then
-			-- If a parser is available in `nvim-treesitter`, auto-install it and enable it after the installation is done
-			require("nvim-treesitter").install(language):await(function()
+			-- auto-install, then attach once done
+			treesitter.install(language):await(function()
 				treesitter_try_attach(buf, language)
 			end)
 		else
-			-- Try to enable treesitter features in case the parser exists but is not available from `nvim-treesitter`
+			-- parser may exist outside nvim-treesitter
 			treesitter_try_attach(buf, language)
 		end
 	end,
 })
 
--- Mini
-require("mini.pairs").setup() -- Auto bracket pairing
-require("mini.surround").setup() -- Bracket surrounding
+-- [[ Mini ]] --
+require("mini.pairs").setup()
+require("mini.surround").setup()
 local spec_treesitter = require("mini.ai").gen_spec.treesitter
 require("mini.ai").setup({
 	custom_textobjects = {
@@ -371,7 +308,7 @@ require("mini.ai").setup({
 	},
 })
 
--- Autocomplete: Blink (you need rust & cargo for this)
+-- [[ Completion: blink (needs rust & cargo to build) ]] --
 local has_blink, blink = pcall(require, "blink.cmp")
 if has_blink then
 	blink.build():pwait()
@@ -398,64 +335,55 @@ if has_blink then
 		},
 	})
 else
-	print("Blink not found")
+	vim.notify("blink.cmp not found", vim.log.levels.WARN)
 end
 
--- IMPORTANT: Because Mason installs binaries into a hidden directory,
--- we tell Neovim exactly where to find the execution command.
-local mason_bin = vim.fn.stdpath("data") .. "/mason/bin/"
+-- [[ LSP ]] --
+-- shared by every server below
+if has_blink then
+	vim.lsp.config("*", { capabilities = blink.get_lsp_capabilities() })
+end
 
--- LSP: Keymaps (Runs automatically whenever an LSP connects)
+map("n", "ge", vim.diagnostic.open_float, { desc = "[G]oto [E]rrors" })
+
 vim.api.nvim_create_autocmd("LspAttach", {
 	callback = function(args)
-		local opts = { buffer = args.buf }
-
-		vim.keymap.set("n", "<leader>ca", vim.lsp.buf.code_action, {
-			buffer = true,
-			desc = "LSP Code Actions (via custom picker)",
-		})
-		vim.keymap.set("n", "gh", vim.lsp.buf.hover, opts)
-		vim.keymap.set("n", "ge", vim.diagnostic.open_float, { desc = "[G]oto [E]errors" })
-		vim.keymap.set("n", "gh", vim.lsp.buf.signature_help, { desc = "[G]oto signature [H]elp" })
-		vim.keymap.set("i", "<C-k>", vim.lsp.buf.signature_help, { desc = "[G]oto signature [H]elp" })
-		vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, opts)
+		local function buf_map(mode, lhs, rhs, desc)
+			map(mode, lhs, rhs, { buffer = args.buf, desc = desc })
+		end
+		buf_map("n", "gh", vim.lsp.buf.hover, "LSP hover")
+		buf_map("i", "<C-k>", vim.lsp.buf.signature_help, "LSP signature help")
+		buf_map("n", "<leader>ca", vim.lsp.buf.code_action, "LSP [C]ode [A]ctions")
+		buf_map("n", "<leader>rn", vim.lsp.buf.rename, "LSP [R]e[n]ame")
 	end,
 })
 
--- LSP: Lua
 vim.lsp.config("lua_ls", {
-	cmd = { mason_bin .. "lua-language-server" },
+	cmd = { "lua-language-server" },
 	filetypes = { "lua" },
-	root_markers = { ".git", "init.lua" },
+	root_markers = { ".luarc.json", ".luarc.jsonc", ".stylua.toml", "stylua.toml", ".git" },
 	settings = {
 		Lua = {
 			diagnostics = { globals = { "vim" } },
 			workspace = { checkThirdParty = false, library = { vim.env.VIMRUNTIME } },
 			runtime = { version = "LuaJIT" },
+			telemetry = { enable = false },
 		},
-		telemetry = { enable = false },
 	},
-	capabilities = blink.get_lsp_capabilities(),
 })
-vim.lsp.enable("lua_ls")
 
--- LSP: C/C++ (clangd)
 vim.lsp.config("clangd", {
 	cmd = {
-		mason_bin .. "clangd",
-		"--background-index", -- Force background indexing
-		-- "--clang-tidy", -- Enable linting
-		"--header-insertion=iwyu", -- Include What You Use suggestions
+		"clangd",
+		"--background-index",
+		-- "--clang-tidy",
+		"--header-insertion=iwyu",
 		"--completion-style=detailed",
-		-- "--fallback-style=llvm",
 	},
 	filetypes = { "c", "cpp", "objc", "objcpp" },
 	root_markers = { ".git", "compile_commands.json", "Makefile" },
-	capabilities = blink.get_lsp_capabilities(),
 })
-vim.lsp.enable("clangd")
 
--- LSP: Python (pyrefly + ruff)
 vim.lsp.config("pyrefly", {
 	cmd = { "pyrefly", "lsp" },
 	filetypes = { "python" },
@@ -466,94 +394,64 @@ vim.lsp.config("ruff", {
 	cmd = { "ruff", "server" },
 	filetypes = { "python" },
 	root_markers = { "pyproject.toml", "ruff.toml", ".ruff.toml", ".git" },
-	init_options = {},
 	on_attach = function(client)
 		-- let pyrefly handle hover
 		client.server_capabilities.hoverProvider = false
 	end,
 })
 
-vim.lsp.enable({ "pyrefly", "ruff" })
-
--- vim.api.nvim_create_autocmd("BufWritePre", {
--- 	pattern = "*.py",
--- 	callback = function(args)
--- 		vim.lsp.buf.format({ bufnr = args.buf, name = "ruff" })
--- 	end,
--- })
-
--- LSP: Zig (zls)
 vim.lsp.config("zls", {
-	cmd = { mason_bin .. "zls" },
+	cmd = { "zls" },
 	filetypes = { "zig", "zir" },
 	root_markers = { "build.zig", "build.zig.zon", ".git" },
-	capabilities = blink.get_lsp_capabilities(),
 	settings = {
 		zls = {
-			-- Make sure to add something like this to your build.zig
-			-- const check = b.step("check", "Check step if the project & tests compile, used by LSP");
-			-- check.dependOn(&exe.step);
-			-- check.dependOn(&exe_tests.step);
+			-- needs a "check" step in build.zig:
+			--   const check = b.step("check", "Check step if the project & tests compile, used by LSP");
+			--   check.dependOn(&exe.step);
+			--   check.dependOn(&exe_tests.step);
 			enable_build_on_save = true,
 			build_on_save_step = "check",
 		},
 	},
 })
-vim.lsp.enable("zls")
 
--- LSP: Go (gopls)
 vim.lsp.config("gopls", {
-	cmd = { mason_bin .. "gopls" },
+	cmd = { "gopls" },
 	filetypes = { "go", "gomod", "gowork", "gotmpl" },
 	root_markers = { ".git", "go.work", "go.mod" },
-	capabilities = blink.get_lsp_capabilities(),
 })
-vim.lsp.enable("gopls")
 
--- LSP: typst (tinymist)
 vim.lsp.config("tinymist", {
 	cmd = { "tinymist" },
 	filetypes = { "typst" },
 	root_markers = { ".git" },
-	capabilities = blink.get_lsp_capabilities(),
 	settings = {
 		exportPdf = "onSave",
 		formatterMode = "typstyle",
 	},
 })
-vim.lsp.enable("tinymist")
 
 vim.lsp.config("html", {
-	cmd = { mason_bin .. "vscode-html-language-server", "--stdio" },
-	filetypes = { "html", "jinja" }, -- Add "jinja" here
+	cmd = { "vscode-html-language-server", "--stdio" },
+	filetypes = { "html", "jinja" },
 	root_markers = { ".git" },
 	init_options = {
 		provideFormatter = true,
-		embeddedLanguages = {
-			css = true,
-			javascript = true,
-		},
+		embeddedLanguages = { css = true, javascript = true },
 		configurationSection = { "html", "css", "javascript" },
 	},
-	capabilities = blink.get_lsp_capabilities(),
 })
-vim.lsp.enable("html")
 
 vim.lsp.config("ts_ls", {
-	cmd = { mason_bin .. "typescript-language-server", "--stdio" },
+	cmd = { "typescript-language-server", "--stdio" },
 	filetypes = { "javascript", "javascriptreact", "typescript", "typescriptreact", "jinja" },
 	root_markers = { "package.json", "tsconfig.json", "jsconfig.json", ".git" },
-	capabilities = blink.get_lsp_capabilities(),
 })
-vim.lsp.enable("ts_ls")
 
---
--- Color Scheme
-require("kanagawa").setup()
-vim.cmd.colorscheme("kanagawa")
--- Light theme: vim.cmd.colorscheme("kanagawa-lotus")
+vim.lsp.enable({ "lua_ls", "clangd", "pyrefly", "ruff", "zls", "gopls", "tinymist", "html", "ts_ls" })
 
--- Formatting
+-- [[ Formatting: conform ]] --
 require("conform").setup({
 	formatters_by_ft = {
 		lua = { "stylua" },
@@ -561,194 +459,86 @@ require("conform").setup({
 		html = { "prettier" },
 		css = { "prettier" },
 		javascript = { "prettier" },
-		markdown = { "prettier" },
 		typescript = { "prettier" },
+		markdown = { "prettier" },
 		jinja = { "djlint" },
 		sql = { "sql_formatter" },
+		zig = { "zigfmt" },
 	},
 	formatters = {
 		prettier = {
 			inherit = false,
 			command = "prettier",
-			args = function(_, _)
-				return {
-					"--stdin-filepath",
-					"$FILENAME",
-					"--print-width",
-					"100",
-					"--prose-wrap",
-					"always",
-				}
-			end,
+			args = { "--stdin-filepath", "$FILENAME", "--print-width", "100", "--prose-wrap", "always" },
 		},
 		djlint = {
-			prepend_args = {
-				"--line-break-after-multiline-tag",
-				"--max-attribute-length",
-				"3",
-			},
+			prepend_args = { "--line-break-after-multiline-tag", "--max-attribute-length", "3" },
 		},
-		zig = { "zigfmt" },
 		sql_formatter = {
-			args = {
-				"--language",
-				"sqlite",
-				"--config",
-				'{"keywordCase":"upper"}',
-			},
+			args = { "--language", "sqlite", "--config", '{"keywordCase":"upper"}' },
 		},
 	},
 })
 
-vim.keymap.set("n", "<leader>cf", function()
-	require("conform").format({
-		lsp_format = "fallback",
-		async = true,
-	})
+map("n", "<leader>cf", function()
+	require("conform").format({ lsp_format = "fallback", async = true })
 end, { desc = "[C]ode [F]ormat" })
 
--- Mason: External binary management
-vim.api.nvim_create_autocmd("VimEnter", {
-	desc = "Initialize external binary management",
-	callback = function()
-		local has_mason, mason = pcall(require, "mason")
-		if has_mason then
-			mason.setup()
-		end
-	end,
-})
-
--- Picker: fzf
-local has_fzf, fzf = pcall(require, "fzf-lua")
-if has_fzf then
-	fzf.setup({
-		"fzf-native",
-		fzf_opts = {
-			-- 🔑 Added 'enter:accept' to the very end of your custom bind string!
-			["--bind"] = "vi,ctrl-g:change-mode,j:down,k:up,G:last,g:first,enter:accept",
-		},
-		keymap = {
-			["ctrl-g"] = "change-mode",
-		},
-		winopts = {
-			preview = {
-				layout = "vertical",
-				vertical = "down:50%",
-			},
-		},
-	})
-
-	vim.keymap.set("n", "<leader>jf", function()
-		fzf.files()
-	end, { desc = "[F]ind [F]iles" })
-	vim.keymap.set("n", "<leader>jg", function()
-		fzf.live_grep()
-	end, { desc = "[F]ind [G]rep" })
-	vim.keymap.set("n", "<leader>jo", function()
-		fzf.buffers()
-	end, { desc = "[F]ind [O]pen Buffers" })
-	vim.keymap.set("n", "<leader>jd", function()
-		fzf.diagnostics_document()
-	end, { desc = "[F]ind [D]iagnostics" })
-	vim.keymap.set("n", "<leader>jr", function()
-		fzf.lsp_references()
-	end, { desc = "[F]ind [R]eferences" })
-	vim.keymap.set("n", "<leader>js", function()
-		fzf.lsp_document_symbols()
-	end, { desc = "[F]ind [S]ymbols" })
-
-	-- fzf.register_ui_select()
-end
-
--- File Exploreer: nvim-tree
+-- [[ File explorer: nvim-tree ]] --
 require("nvim-tree").setup({
-	-- Disables netrw (built-in explorer) to avoid conflicts
 	disable_netrw = true,
 	hijack_netrw = true,
-
-	-- Better visual experience
+	sync_root_with_cwd = true,
 	view = {
 		width = 35,
-		relativenumber = false, -- Great for jumping around with 5j, 10k
+		relativenumber = false,
 	},
 	renderer = {
 		group_empty = true,
 		highlight_opened_files = "all",
 	},
 	filters = {
-		dotfiles = false, -- Set to true if you want to hide .gitignore, .ds_store, etc.
+		dotfiles = false,
 	},
 	actions = {
-		open_file = {
-			resize_window = true,
-		},
+		open_file = { resize_window = true },
 	},
 	git = {
-		ignore = false, -- Show .gitignore-d files
+		ignore = false, -- show .gitignore-d files
 	},
 })
 
--- Toggle the tree: <leader>e (e for Explorer)
-vim.keymap.set("n", "<leader>we", ":NvimTreeToggle<CR>", { desc = "[W]indow [E]xplorer Toggle" })
+map("n", "<leader>we", "<cmd>NvimTreeToggle<CR>", { desc = "[W]indow [E]xplorer Toggle" })
+map("n", "<leader>fe", "<cmd>NvimTreeFindFile<CR>", { desc = "[F]ind in [E]xplorer" })
 
--- Focus the tree: <leader>ef (e for explorer, f for focus)
--- Useful if you're in a file and want to jump back to the tree without toggling it
-vim.keymap.set("n", "<leader>fe", ":NvimTreeFindFile<CR>", { desc = "[F]ind in [E]" })
-
--- DAP
+-- [[ Debugging: DAP ]] --
 local dap = require("dap")
--- Helper function to make defining keymaps cleaner
-local function map(mode, lhs, rhs, desc)
-	vim.keymap.set(mode, lhs, rhs, { silent = true, desc = "DAP: " .. desc })
+local dap_widgets = require("dap.ui.widgets")
+
+local function dap_map(lhs, rhs, desc)
+	map("n", lhs, rhs, { silent = true, desc = "DAP: " .. desc })
 end
 
--- ==========================================
--- 1. Execution & Flow Control
--- ==========================================
--- Start debugging or jump to the next breakpoint
-map("n", "<F5>", dap.continue, "Start / Continue Debugging")
--- Step OVER a line of code (execute it, but don't drop inside its function)
-map("n", "<F10>", dap.step_over, "Step Over")
--- Step INTO a function call to debug what's inside it
-map("n", "<F11>", dap.step_into, "Step Into")
--- Step OUT of the current function back to where it was called
-map("n", "<F12>", dap.step_out, "Step Out")
-
--- ==========================================
--- 2. Breakpoint Management
--- ==========================================
--- Toggle a red-dot breakpoint on the current line
-map("n", "<leader>db", dap.toggle_breakpoint, "Toggle Breakpoint")
--- Clear all active breakpoints in the current workspace
-map("n", "<leader>dc", dap.clear_breakpoints, "Clear All Breakpoints")
-
--- ==========================================
--- 3. Inspection & State (Great for Math!)
--- ==========================================
--- Hover over a variable (like a Vector3 or Matrix) to see its current value instantly
-map("n", "<leader>dh", function()
-	require("dap.ui.widgets").hover()
-end, "Hover Variable Value")
-
--- scopes (locals) in a sidebar
-local widgets = require("dap.ui.widgets")
-vim.keymap.set("n", "<leader>ds", function()
-	widgets.sidebar(widgets.scopes).open()
-end)
-
--- call stack in a float; <CR> on a frame jumps to it
-vim.keymap.set("n", "<leader>df", function()
-	widgets.centered_float(widgets.frames)
-end)
-
--- local dapui = require("dapui")
--- map("n", "<leader>du", dapui.toggle, "[D]ebug [U]I Toggle")
+dap_map("<F5>", dap.continue, "Start / Continue")
+dap_map("<F10>", dap.step_over, "Step Over")
+dap_map("<F11>", dap.step_into, "Step Into")
+dap_map("<F12>", dap.step_out, "Step Out")
+dap_map("<leader>db", dap.toggle_breakpoint, "Toggle Breakpoint")
+dap_map("<leader>dc", dap.clear_breakpoints, "Clear All Breakpoints")
+dap_map("<leader>dh", dap_widgets.hover, "Hover Variable Value")
+dap_map("<leader>ds", function()
+	dap_widgets.sidebar(dap_widgets.scopes).open()
+end, "Scopes Sidebar")
+dap_map("<leader>df", function()
+	dap_widgets.centered_float(dap_widgets.frames)
+end, "Call Stack (<CR> jumps to frame)")
 
 dap.adapters.python = function(callback, config)
 	if config.request == "launch" then
+		local venv = os.getenv("VIRTUAL_ENV")
 		callback({
 			type = "executable",
-			command = os.getenv("VIRTUAL_ENV") and (os.getenv("VIRTUAL_ENV") .. "/bin/python") or "python3",
+			command = venv and (venv .. "/bin/python") or "python3",
 			args = { "-m", "debugpy.adapter" },
 		})
 	end
@@ -761,12 +551,11 @@ dap.configurations.python = {
 		name = "Launch Current File (Active Venv)",
 		program = "${file}",
 		pythonPath = function()
-			local cwd = vim.fn.getcwd()
-			if vim.fn.executable(cwd .. "/.venv/bin/python") == 1 then
-				return cwd .. "/.venv/bin/python"
-			else
-				return "/usr/bin/python3"
+			local venv_python = vim.fn.getcwd() .. "/.venv/bin/python"
+			if vim.fn.executable(venv_python) == 1 then
+				return venv_python
 			end
+			return "/usr/bin/python3"
 		end,
 		console = "externalTerminal",
 	},
@@ -774,14 +563,14 @@ dap.configurations.python = {
 
 dap.adapters.lldb = {
 	type = "executable",
-	command = "lldb-dap", -- called lldb-vscode on older LLVM versions
+	command = "lldb-dap", -- lldb-vscode on older LLVM
 	name = "lldb",
 }
 
 local function test_name_at_cursor()
 	local line_nr = vim.fn.search([[^\s*test\s\+"]], "bnW")
 	if line_nr == 0 then
-		print("No test found!")
+		vim.notify("No test found", vim.log.levels.WARN)
 		return nil
 	end
 	return vim.fn.getline(line_nr):match('test%s+"(.-)"')
@@ -814,35 +603,29 @@ dap.configurations.zig = {
 	},
 }
 
--- Jumper: hop.nivm
+-- [[ Jumping: hop ]] --
 local hop = require("hop")
 local hop_treesitter = require("hop-treesitter")
 
 hop.setup({
-	keys = "wertyuiopasdfghjklcvnmx", -- Customize your hinting keys here
+	keys = "wertyuiopasdfghjklcvnmx",
 	multi_windows = true,
 })
 
--- Test Cases: camelCase test_PascalCase snake_case 0.12 -0.23 A AA       b  b 1 123
+-- Words split on case/underscores, plus numbers.
+-- Test cases: camelCase test_PascalCase snake_case 0.12 -0.23 A AA       b  b 1 123
 local function hop_word_pattern()
-	hop.hint_patterns({
-		callback = function(target)
-			print("blah")
-			if target == " " then
-				hop.hint_lines()
-			end
-		end,
-		-- }, "\\v[a-z]+|[A-Z]+|[A-Z][A-Z]+|[A-Z][a-z]+|[0-9][0-9\\.]+")
-	}, "\\v\\u\\l+|\\u+(\\l)@!|\\l+|\\d[0-9.]*")
+	hop.hint_patterns({}, "\\v\\u\\l+|\\u+(\\l)@!|\\l+|\\d[0-9.]*")
 end
 
+-- ; hops words; while hinting, ; switches to lines and : to treesitter nodes
 local function hop_word_or_line_or_node()
 	local start_pos = vim.api.nvim_win_get_cursor(0)
 	hop_word_pattern()
 	local end_pos = vim.api.nvim_win_get_cursor(0)
 	local jumped = start_pos[1] ~= end_pos[1] or start_pos[2] ~= end_pos[2]
 
-	-- If we havent' jumped and there is a queued key (not consumed by hop)
+	-- not jumped and a key is queued (hop cancelled on it)
 	if not jumped and vim.fn.getchar(1) ~= 0 then
 		local c = vim.fn.getchar()
 		local key = type(c) == "number" and vim.fn.nr2char(c) or c
@@ -854,117 +637,50 @@ local function hop_word_or_line_or_node()
 			vim.cmd("redraw")
 			hop_treesitter.hint_nodes()
 		else
-			-- not our trigger key — put it back so it behaves
-			-- exactly as if Hop's own cancel had handed it off normally
+			-- not ours: hand it back as if hop's cancel had passed it on
 			vim.fn.feedkeys(key, "n")
 		end
 	end
 end
 
-vim.keymap.set({ "n", "v", "o" }, ";", hop_word_or_line_or_node, { desc = "Hop Words (;; for Lines) (;: for nodes)" })
--- -- Jumper: hop.nivm
--- --
--- local hop = require("hop")
--- local hop_treesitter = require("hop-treesitter")
--- hop.setup({
--- 	keys = "wertyuiopasdfghjklcvnmx", -- Customize your hinting keys here
--- 	multi_windows = true,
--- })
---
--- vim.keymap.set({ "n", "v", "o" }, ";", hop.hint_words, {desc = "Hop Words"})
+map(nvo, ";", hop_word_or_line_or_node, { desc = "Hop Words (;; for Lines) (;: for nodes)" })
 
--- -- Test Cases: camelCase test_PascalCase snake_case 0.12 -0.23 A AA       b  b 1 123
--- vim.keymap.set({ "n", "v", "o" }, ";", function()
--- 	hop.hint_patterns({
--- 		callback = function(target)
--- 			print("blah")
--- 			if target == " " then
--- 				hop.hint_lines()
--- 			end
--- 		end,
--- 	}, "\\v[a-z]+|[A-Z]+|[A-Z][A-Z]+|[A-Z][a-z]+|[0-9][0-9\\.]+")
--- end, { desc = "Hop Word" })
--- vim.keymap.set({ "n", "v", "o" }, "<leader>;l", hop.hint_lines, { desc = "Hop Word" })
--- vim.keymap.set({ "n", "v", "o" }, "<leader>;n", hop_treesitter.hint_nodes, { desc = "Hop Node" })
+-- [[ Custom plugins (lua/custom/*) ]] --
+-- Each entry is (re)loaded by load_custom_plugins(); <leader>rp reloads all of them.
+local custom_plugins = {
+	floaterm = function(floaterm)
+		floaterm.setup()
+		map({ "n", "t" }, "<leader>wt", "<cmd>FloaTermToggle<CR>", { desc = "Toggle [W]indow [T]erminal" })
+		map({ "n", "t" }, "<C-Space>", "<cmd>FloaTermToggle<CR>", { desc = "Toggle [W]indow [T]erminal" })
+		map("t", "<leader>q", "<cmd>close<CR>", { desc = "Quit window in terminal mode" })
+		map("n", "<leader>fq", "<cmd>FloaTermQuickfix<CR>", { desc = "[F]ind [Q]uickfix" })
+		map("n", "<leader>rr", function()
+			floaterm.send_cmd_to_terminal("!!")
+		end, { desc = "Rerun last command in terminal" })
+	end,
 
--- Floating terminal (custom)
-local floaterm = require("custom.floaterm")
-floaterm.setup()
-
-vim.keymap.set({ "n", "t" }, "<leader>wt", "<cmd>FloaTermToggle<CR>", { desc = "Toggle [W]indow [T]erminal" })
-vim.keymap.set({ "n", "t" }, "<C-Space>", "<cmd>FloaTermToggle<CR>", { desc = "Toggle [W]indow [T]erminal" })
-vim.keymap.set({ "t" }, "<leader>q", "<cmd>close<CR>", { desc = "Quit window in terminal mode" })
-vim.keymap.set({ "n" }, "<leader>fq", "<cmd>FloaTermQuickfix<CR>", { desc = "[F]ind [Q]uickfix" })
-vim.keymap.set({ "n" }, "<leader>rr", function()
-	floaterm.send_cmd_to_terminal("!!")
-end, { desc = "Rerun last command in terminal" })
-
--- Text Objects
--- local text_objects = require("custom.text_objects")
---
--- vim.keymap.set({ "x", "o" }, "ic", function()
---  text_objects.select_text_object("function_call")
--- end, { desc = "Select function call" })
---
--- vim.keymap.set({ "x", "o" }, "ac", function()
---  text_objects.select_text_object("function_call")
--- end, { desc = "Select function call" })
---
--- vim.keymap.set({ "x", "o" }, "if", function()
---  text_objects.select_text_object("function_inner")
--- end, { desc = "Select inner arguments" })
---
--- vim.keymap.set({ "x", "o" }, "af", function()
---  text_objects.select_text_object("function_outer")
--- end, { desc = "Select outer arguments" })
---
--- vim.keymap.set({ "x", "o" }, "ia", function()
---  text_objects.select_text_object("parameter_inner")
--- end, { desc = "Select inner arguments" })
---
--- vim.keymap.set({ "x", "o" }, "aa", function()
---  text_objects.select_text_object("parameter_outer")
--- end, { desc = "Select outer arguments" })
---
-vim.keymap.set("n", "<leader>rs", ":source %<CR>", { desc = "Source this file" })
-
----
-local function load_picker_plugin()
-	-- 1. Clear the cached module so Neovim looks at the file on disk again
-	package.loaded["custom.picker"] = nil
-
-	-- 2. Re-require and setup
-	local status, picker = pcall(require, "custom.picker")
-	if status then
+	picker = function(picker)
 		picker.setup()
 		vim.ui.select = picker.ui_select
-		vim.keymap.set("n", "<leader>ft", function()
-			require("custom.picker").ui_select({
-				"Apples",
-				"Apples 2",
-				"Apples 3",
-				"Blah Apples",
-				"Blah Apples 2",
-				"Blah Apples 3",
-				"Cherries",
-				"Bananas",
-			}, {}, function(item, idx)
+
+		-- picker test scaffolding
+		local test_items = {
+			"Apples",
+			"Apples 2",
+			"Apples 3",
+			"Blah Apples",
+			"Blah Apples 2",
+			"Blah Apples 3",
+			"Cherries",
+			"Bananas",
+		}
+		map("n", "<leader>ft", function()
+			picker.ui_select(test_items, {}, function(item, idx)
 				print("Selected: " .. vim.inspect(item) .. ", " .. vim.inspect(idx))
 			end)
-		end, { desc = "Custom picker" })
-
-		vim.keymap.set("n", "<leader>kt", function()
-			local items = {
-				"Apples",
-				"Apples 2",
-				"Apples 3",
-				"Blah Apples",
-				"Blah Apples 2",
-				"Blah Apples 3",
-				"Cherries",
-				"Bananas",
-			}
-			require("custom.picker").generic_select(items, {
+		end, { desc = "Custom picker (test)" })
+		map("n", "<leader>kt", function()
+			picker.generic_select(test_items, {
 				prompt = "Choose something",
 				on_action = {
 					["<CR>"] = function(items)
@@ -972,99 +688,76 @@ local function load_picker_plugin()
 					end,
 				},
 			})
-		end, { desc = "Custom picker" })
+		end, { desc = "Custom generic picker (test)" })
 
-		vim.keymap.set("n", "<leader>fs", function()
-			require("custom.picker").find_symbols()
-		end, { desc = "[F]ind [S]ymbols" })
+		map("n", "<leader>fs", picker.find_symbols, { desc = "[F]ind [S]ymbols" })
+		map("n", "<leader>fd", picker.find_diagnostics, { desc = "[F]ind [D]iagnostics" })
+		map("n", "<leader>ff", picker.find_files, { desc = "[F]ind [F]iles" })
+		map("n", "<leader>fg", picker.live_grep, { desc = "[F]ind Live [G]rep" })
+		map("n", "<leader>fo", picker.find_buffers, { desc = "[F]ind [O]pen Buffers" })
+		map("n", "<leader>fu", picker.find_references, { desc = "[F]ind [U]sages" })
+		map("n", "gd", picker.find_definitions, { desc = "Goto definition" })
+		map("n", "gi", picker.find_implementations, { desc = "Goto implementation" })
+		map("n", "gD", picker.find_declarations, { desc = "Goto declaration" })
+		map("n", "gt", picker.find_typedefs, { desc = "Goto type definition" })
+	end,
 
-		vim.keymap.set("n", "<leader>fd", function()
-			require("custom.picker").find_diagnostics()
-		end, { desc = "[F]ind [D]iagnostics" })
-
-		vim.keymap.set("n", "<leader>ff", function()
-			require("custom.picker").find_files()
-		end, { desc = "[F]ind [F]iles" })
-
-		vim.keymap.set("n", "<leader>fg", function()
-			require("custom.picker").live_grep()
-		end, { desc = "[F]ind Live [G]rep" })
-
-		vim.keymap.set("n", "<leader>fo", function()
-			require("custom.picker").find_buffers()
-		end, { desc = "[F]ind [O]pen Buffers" })
-
-		vim.keymap.set("n", "<leader>fu", function()
-			require("custom.picker").find_references()
-		end, { desc = "[F]ind [U]sages" })
-
-		vim.keymap.set("n", "gd", picker.find_definitions, {})
-		vim.keymap.set("n", "gi", picker.find_implementations, {})
-		vim.keymap.set("n", "gD", picker.find_declarations, {})
-		vim.keymap.set("n", "gt", picker.find_typedefs, {})
-	else
-		vim.notify("Failed to reload picker: " .. tostring(picker), vim.log.levels.ERROR)
-	end
-end
-load_picker_plugin()
-
-vim.keymap.set("n", "<leader>rp", load_picker_plugin, { desc = "reload plugin" })
-
--- Custom Status Line
-local function load_statustline_plugin()
-	package.loaded["custom.statusline"] = nil
-
-	local status, statusline = pcall(require, "custom.statusline")
-	if status then
+	statusline = function(statusline)
 		statusline.setup()
-	else
-		vim.notify("Failed to reload picker: " .. tostring(statusline), vim.log.levels.ERROR)
-	end
-end
-load_statustline_plugin()
+	end,
 
-vim.keymap.set("n", "<leader>rp", load_statustline_plugin, { desc = "reload plugin" })
-
--- Custom Tab Line
-local function load_tabline_plugin()
-	package.loaded["custom.tabline"] = nil
-
-	local status, tabline = pcall(require, "custom.tabline")
-	if status then
+	tabline = function(tabline)
 		tabline.setup()
+		map("n", "<leader>tl", tabline.open_next_buffer, { desc = "[T]ab Next" })
+		map("n", "<leader>th", tabline.open_prev_buffer, { desc = "[T]ab Prev" })
+		map("n", "<leader>tj", tabline.jump_mode, { desc = "[T]ab [J]ump Mode" })
+		map("n", "<leader>;", tabline.jump_mode, { desc = "[T]ab [J]ump Mode" })
+	end,
 
-		vim.keymap.set("n", "<leader>tl", tabline.open_next_buffer, { desc = "[T]ab Next" })
-		vim.keymap.set("n", "<leader>th", tabline.open_prev_buffer, { desc = "[T]ab Prev" })
-		vim.keymap.set("n", "<leader>tj", tabline.jump_mode, { desc = "[T]ab [J]ump Mode" })
-		vim.keymap.set("n", "<leader>;", tabline.jump_mode, { desc = "[T]ab [J]ump Mode" })
-	else
-		vim.notify("Failed to reload tabline: " .. tostring(tabline), vim.log.levels.ERROR)
+	projects = function(projects)
+		projects.setup({})
+		map("n", "<leader>pa", projects.add, { desc = "[P]rojects [A]dd" })
+		map("n", "<leader>pr", projects.remove, { desc = "[P]rojects [R]emove" })
+		map("n", "<leader>ps", projects.switch, { desc = "[P]rojects [S]witch" })
+	end,
+
+	doaswrite = function(doaswrite)
+		doaswrite.setup({ keymap = false })
+		map("n", "<leader>W", doaswrite.write, { desc = "doas [W]rite" })
+	end,
+}
+
+local function load_custom_plugins()
+	for name, on_load in pairs(custom_plugins) do
+		local module = "custom." .. name
+		package.loaded[module] = nil
+		local ok, plugin = pcall(require, module)
+		if ok then
+			on_load(plugin)
+		else
+			vim.notify("Failed to load " .. module .. ": " .. tostring(plugin), vim.log.levels.ERROR)
+		end
 	end
 end
-load_tabline_plugin()
 
-vim.keymap.set("n", "<leader>rp", load_tabline_plugin, { desc = "reload plugin" })
+load_custom_plugins()
+map("n", "<leader>rp", load_custom_plugins, { desc = "[R]eload custom [P]lugins" })
 
--- Typst and Zathura utility
-vim.keymap.set("n", "<leader>rt", function()
+-- [[ Typst + Zathura ]] --
+map("n", "<leader>rt", function()
 	local file = vim.api.nvim_buf_get_name(0)
-
 	if not file:match("%.typ$") then
 		vim.notify("Current buffer is not a .typ file", vim.log.levels.WARN)
 		return
 	end
-
 	local pdf = file:gsub("%.typ$", ".pdf")
 
-	local file_esc = vim.fn.shellescape(file)
-	local pdf_esc = vim.fn.shellescape(pdf)
-
-	-- Run typst watch to live-update the pdf
-	-- Run zathura to render the pdf
-	-- Make sure when zathura is closed the typst watch is also closed
-	local cmd = string.format("typst watch %s & PID=$! ; zathura %s ; kill $PID", file_esc, pdf_esc)
-
+	-- typst watch live-updates the pdf; killed when zathura closes
+	local cmd = string.format(
+		"typst watch %s & PID=$! ; zathura %s ; kill $PID",
+		vim.fn.shellescape(file),
+		vim.fn.shellescape(pdf)
+	)
 	vim.fn.jobstart({ "sh", "-c", cmd }, { detach = true })
-
 	vim.notify("Started Typst & Zathura", vim.log.levels.INFO)
 end, { desc = "[R]un [T]ypst watch and Zathura" })

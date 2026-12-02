@@ -1,0 +1,4 @@
+#!/bin/bash
+
+# When rebooting/shutting down take a snapshot
+exec /usr/local/bin/btrfs-snapshot
