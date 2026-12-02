@@ -1,0 +1,8 @@
+#!/bin/bash
+d=$(date +%F_%H-%M-%S)
+btrfs subvolume snapshot -r /     /.snapshots/root-$d
+btrfs subvolume snapshot -r /home /.snapshots/home-$d
+
+
+
+

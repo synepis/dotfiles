@@ -108,6 +108,11 @@ alias ls='ls --color=auto'
 alias ll='ls -lah'
 alias vim='nvim'
 
+# mkcd
+mkcd() {
+    mkdir -p "$1" && cd "$1"
+}
+
 # Git
 alias gs="git status"
 alias gp="git pull"
@@ -118,18 +123,25 @@ alias gcm="git commit -am"
 alias gco="git checkout"
 
 #Docker
-alias dup="docker-compose up"
-alias ddown="docker-compose down -v"
+alias dup="docker compose up"
+alias ddown="docker compose down -v"
 
 # Samba drive
 alias samba-on="sudo systemctl start smb nmb"
 alias samba-off="sudo systemctl stop smb nmb"
+
+# Local binaries
+export PATH=$PATH:$HOME/.local/bin
 
 # Golang
 export PATH=$PATH:/usr/local/go/bin
 
 # Zig
 export PATH=$PATH:"$HOME/sdk/zig-x86_64-linux-0.16.0/"
+export ZIG_LOCAL_CACHE_DIR="$HOME/.cache/zig-local"
+
+# Python
+export PYTHONPYCACHEPREFIX="$HOME/.cache/pycache"
 
 # Custom for this computer
 source ~/.zshrc_local

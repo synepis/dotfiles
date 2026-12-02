@@ -26,8 +26,7 @@ set $menu "wofi --show drun"
 font pango:Noto Sans Mono 13px 
 
 ### Output configuration
-set $wallpaper ~/Pictures/wallpapers/cafe.jpg
-#set $wallpaper ~/Pictures/background-green-forrest.jpg 
+set $wallpaper ~/Pictures/background.jpg
 output * bg $wallpaper fill
 
 # Work
@@ -36,6 +35,14 @@ output eDP-1 position 0,190
 
 # Home
 # output HDMI-A-1 scale 1.7
+
+# Setup GTK theme and cursor size when scaling is involved
+seat * xcursor_theme Adwaita 24
+
+exec_always {
+    gsettings set org.gnome.desktop.interface cursor-theme 'Adwaita'
+    gsettings set org.gnome.desktop.interface cursor-size 24
+}
 
 ### Idle configuration
 #
@@ -307,9 +314,13 @@ exec nm-applet
 # Always open the calculator in floating mode
 for_window [app_id="org.gnome.Calculator"] floating enable
 
+
+# Always open the calculator in floating mode
+for_window [app_id="org.pulseaudio.pavucontrol"] floating enable
+
 # Gaps config
-gaps outer 2
-gaps inner 2
+# gaps outer 10 
+# gaps inner 2
 
 include /etc/sway/config.d/*
 
@@ -318,3 +329,6 @@ input "9639:64097:Compx_2.4G_Receiver_Mouse" {
     pointer_accel 0.0
     accel_profile flat
 }
+
+
+exec gentoo-pipewire-launcher restart

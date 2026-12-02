@@ -10,14 +10,12 @@ function M.setup()
 	vim.api.nvim_create_user_command("FloaTermToggle", function()
 		M.toggle_terminal()
 	end, {})
-
-	vim.api.nvim_create_user_command("FloaTermSendCmd", function(cmd)
-		M.toggle_terminal(cmd)
-	end, {})
-
 	vim.api.nvim_create_user_command("FloaTermQuickfix", function()
 		M.yank_to_quickfix()
 	end, {})
+	vim.api.nvim_create_user_command("FloaTermSendCmd", function(opts)
+		M.send_cmd_to_terminal(opts.args)
+	end, { nargs = "+" })
 end
 
 function M.yank_to_quickfix()
@@ -124,29 +122,41 @@ function M.toggle_terminal()
 		state.chan_id = vim.fn.termopen(os.getenv("SHELL") or "bash")
 	end
 
-	-- Always enter insert mode when opening
-	vim.cmd("startinsert")
+	-- Always enter normal mode
+	vim.cmd([[stopinsert]])
+end
+
+local function is_win_open()
+	return state.win and vim.api.nvim_win_is_valid(state.win)
+end
+
+local function is_chan_alive()
+	if not state.chan_id then
+		return false
+	end
+	local ok = pcall(vim.fn.jobpid, state.chan_id)
+	return ok
 end
 
 function M.send_cmd_to_terminal(command)
-	-- 1. If terminal doesn't exist or was deleted, create it
-	if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then
-		-- Reuse your existing toggle/open function logic here to spawn it
+	-- Recreate the terminal if the buffer is gone or the shell has exited
+	if state.buf and vim.api.nvim_buf_is_valid(state.buf) and not is_chan_alive() then
+		vim.api.nvim_buf_delete(state.buf, { force = true })
+		state.buf = nil
+		state.chan_id = nil
+	end
+
+	-- Make sure the float is visible
+	if not is_win_open() then
 		M.toggle_terminal()
 	end
 
-	-- 2. Send the command + Carriage Return (\n)
-	-- \21 is Ctrl-U (Line Kill)
-	-- \12 is Ctrl-L (Clear Screen)
-	if state.chan_id then
-		vim.api.nvim_chan_send(state.chan_id, "\27Sclear\n")
-		vim.api.nvim_chan_send(state.chan_id, command .. "\n")
+	if not state.chan_id then
+		return
 	end
 
-	-- 3. Ensure the window is open so we can see the result
-	if not state.win or not vim.api.nvim_win_is_valid(state.win) then
-		M.toggle_terminal()
-	end
+	-- \21 = Ctrl-U (kill line), \12 = Ctrl-L (clear screen, not saved in history)
+	vim.api.nvim_chan_send(state.chan_id, "\21\12" .. command .. "\r")
 end
 
 return M
