@@ -227,13 +227,14 @@ local function setup_auto_commands()
 		end,
 	})
 
-	vim.api.nvim_create_autocmd("BufModifiedSet", {
+	local modified_event = vim.fn.exists("##BufModifiedSet") == 1 and "BufModifiedSet" or "OptionSet"
+	vim.api.nvim_create_autocmd(modified_event, {
 		group = state.autogroup,
+		pattern = modified_event == "OptionSet" and "modified" or nil,
 		callback = function()
 			create_tab_line()
 		end,
 	})
-
 	vim.api.nvim_create_autocmd("OptionSet", {
 		group = state.autogroup,
 		pattern = "buflisted",
