@@ -1,8 +1,75 @@
 #!/bin/bash
-d=$(date +%F_%H-%M-%S)
-btrfs subvolume snapshot -r /     /.snapshots/root-$d
-btrfs subvolume snapshot -r /home /.snapshots/home-$d
+# btrfs-snapshot: take read-only snapshots of / and /home, then prune old ones.
+#
+# Retention, per subvolume (root, home):
+#   - always keep the newest $keep_recent snapshots
+#   - also keep the newest snapshot of each day for the last $keep_days days
+#   - also keep the newest snapshot of each ISO week for the last
+#     $root_keep_weeks (root) or $home_keep_weeks (home) weeks
+#   - delete everything else
+#
+# Only names like root-YYYY-MM-DD_HH-MM-SS are ever pruned. To keep a snapshot
+# forever, rename it (e.g. mv root-2026-12-16_17-00-00 pinned-root-2026-12-16).
 
+set -euo pipefail
+export LC_ALL=C
 
+snap_dir=${SNAP_DIR:-/.snapshots}
+keep_recent=${KEEP_RECENT:-5}
+keep_days=${KEEP_DAYS:-14}
+root_keep_weeks=${ROOT_KEEP_WEEKS:-8}
+home_keep_weeks=${HOME_KEEP_WEEKS:-52}
 
+stamp=$(date +%F_%H-%M-%S)
+btrfs subvolume snapshot -r /     "$snap_dir/root-$stamp"
+btrfs subvolume snapshot -r /home "$snap_dir/home-$stamp"
 
+prune_snapshots() {
+    local prefix=$1 keep_weeks=$2
+    local -a snaps=()
+    local -A keep_set=() seen_day=() seen_week=()
+    local cutoff week_cutoff name day week snap i n
+
+    shopt -s nullglob
+    # names sort by time, and the glob comes back sorted (LC_ALL=C)
+    snaps=("$snap_dir/$prefix"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*)
+    shopt -u nullglob
+    n=${#snaps[@]}
+
+    # the newest $keep_recent
+    for (( i = n - keep_recent; i < n; i++ )); do
+        (( i >= 0 )) && keep_set[${snaps[i]}]=1
+    done
+
+    # the newest of each day within $keep_days
+    cutoff=$(date -d "-$keep_days days" +%F)
+    for (( i = n - 1; i >= 0; i-- )); do
+        name=${snaps[i]##*/}
+        day=${name#"$prefix"-}
+        day=${day%%_*}
+        [[ $day < $cutoff ]] && continue
+        [[ -n ${seen_day[$day]-} ]] && continue
+        seen_day[$day]=1
+        keep_set[${snaps[i]}]=1
+    done
+
+    # the newest of each ISO week within $keep_weeks
+    week_cutoff=$(date -d "-$keep_weeks weeks" +%F)
+    for (( i = n - 1; i >= 0; i-- )); do
+        name=${snaps[i]##*/}
+        day=${name#"$prefix"-}
+        day=${day%%_*}
+        [[ $day < $week_cutoff ]] && continue
+        week=$(date -d "$day" +%G-W%V)
+        [[ -n ${seen_week[$week]-} ]] && continue
+        seen_week[$week]=1
+        keep_set[${snaps[i]}]=1
+    done
+
+    for snap in "${snaps[@]}"; do
+        [[ -n ${keep_set[$snap]-} ]] || btrfs subvolume delete "$snap"
+    done
+}
+
+prune_snapshots root "$root_keep_weeks"
+prune_snapshots home "$home_keep_weeks"

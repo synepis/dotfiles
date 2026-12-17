@@ -1,0 +1,35 @@
+#!/bin/bash
+# sway-idle: locking, screen power-off and suspension
+#
+# usage (sway config):  exec ~/.local/bin/sway-idle $wallpaper
+#
+#   5 min   lock
+#   10 min  screens off (back on at the next input)
+#   15 min  suspend, laptops only (machines with a battery)
+#   before any sleep: lock, unless already locked
+
+wallpaper=${1:-}
+
+lock_cmd="swaylock -f -c 000000"
+if [[ -n $wallpaper ]]; then
+    lock_cmd+=" -i '$wallpaper'" # This breaks if there is a quote in the $wallpaper path!
+fi
+
+has_battery() {
+    local batteries=(/sys/class/power_supply/BAT*)
+    [[ -e ${batteries[0]} ]]
+}
+
+swayidle_args=(
+    -w
+    timeout 300 "$lock_cmd"
+    timeout 600 'swaymsg "output * power off"' resume 'swaymsg "output * power on"'
+)
+
+if has_battery; then
+    swayidle_args+=(timeout 900 'loginctl suspend')
+fi
+
+swayidle_args+=(before-sleep "pidof swaylock || $lock_cmd")
+
+exec swayidle "${swayidle_args[@]}"

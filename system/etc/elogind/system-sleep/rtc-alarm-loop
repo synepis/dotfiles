@@ -1,0 +1,82 @@
+#!/bin/sh
+#
+# Every suspend sets an RTC wake alarm $alarm_secs ahead. On an alarm wake:
+#   - lid closed and no external monitor  -> power off
+#   - battery discharging at or below $critical_percent  -> power off
+#   - otherwise                            -> suspend again (which re-arms the alarm)
+# A wake by the user (key, lid opened) before the alarm resumes normally.
+#
+# elogind calls it with $1 = pre|post and $2 = suspend|hibernate|hybrid-sleep|...
+# Log: /var/log/rtc-alarm-loop.log
+
+alarm_secs=300
+critical_percent=5
+rtc_alarm=/sys/class/rtc/rtc0/wakealarm
+due_file=/run/rtc-alarm-loop.due
+log_file=/var/log/rtc-alarm-loop.log
+
+log() {
+    echo "$(date '+%F %T') $*" >> "$log_file"
+}
+
+lid_closed() {
+    grep -qs closed /proc/acpi/button/lid/*/state
+}
+
+external_monitor() {
+    for status_file in /sys/class/drm/card*-*/status; do
+        case $status_file in
+            *-eDP-*) continue ;;
+        esac
+        [ "$(cat "$status_file" 2>/dev/null)" = connected ] && return 0
+    done
+    return 1
+}
+
+battery_critical() {
+    for bat in /sys/class/power_supply/BAT*; do
+        [ "$(cat "$bat/status" 2>/dev/null)" = Discharging ] || continue
+        capacity=$(cat "$bat/capacity" 2>/dev/null) || continue
+        [ "$capacity" -le "$critical_percent" ] && return 0
+    done
+    return 1
+}
+
+# run detached: this hook runs inside the current sleep transition
+run_detached() {
+    setsid -f sh -c "sleep 1; $1" >/dev/null 2>&1
+}
+
+[ "${2-}" = suspend ] || exit 0
+ls -d /sys/class/power_supply/BAT* >/dev/null 2>&1 || exit 0   # laptops only
+
+case ${1-} in
+    pre)
+        echo 0 > "$rtc_alarm"
+        echo "+$alarm_secs" > "$rtc_alarm"
+        echo $(( $(date +%s) + alarm_secs )) > "$due_file"
+        ;;
+    post)
+        [ -f "$due_file" ] || exit 0
+        due=$(cat "$due_file")
+        rm -f "$due_file"
+        echo 0 > "$rtc_alarm"
+
+        # woken before the alarm was due: the user woke it
+        if [ "$(date +%s)" -lt $(( due - 5 )) ]; then
+            exit 0
+        fi
+
+        if lid_closed && ! external_monitor; then
+            log "alarm wake, lid closed, no external monitor: powering off"
+            run_detached 'loginctl poweroff --ignore-inhibitors'
+        elif battery_critical; then
+            log "alarm wake, battery at or below ${critical_percent}%: powering off"
+            run_detached 'loginctl poweroff --ignore-inhibitors'
+        else
+            log "alarm wake: suspending again"
+            run_detached 'loginctl suspend'
+        fi
+        ;;
+esac
+exit 0
