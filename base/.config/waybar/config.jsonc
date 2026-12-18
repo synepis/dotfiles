@@ -16,7 +16,6 @@
     ],
     "modules-right": [
         "idle_inhibitor",
-		"custom/openvpn",
 		"custom/screen-recorder",
         "network",
         "power-profiles-daemon",
@@ -111,9 +110,10 @@
         "format-icons": ["", "", ""]
     },
     "backlight": {
-        // "device": "acpi_video1",
         "format": "{percent}% {icon}",
-        "format-icons": ["🌑", "🌘", "🌗", "🌖", "🌕"]
+        "format-icons": ["🌑", "🌘", "🌗", "🌖", "🌕"],
+	    "on-scroll-up": "~/.config/waybar/scripts/backlight.sh +2",
+	    "on-scroll-down": "~/.config/waybar/scripts/backlight.sh -2",
     },
     "battery": {
         "states": {
@@ -183,14 +183,6 @@
 			"suspend": "systemctl suspend",
 			"hibernate": "systemctl hibernate"
 		}
-    },
-    "custom/openvpn": { 
-	    "exec": "~/.config/waybar/scripts/openvpn3-status.sh",
-	    "on-click": "~/.config/waybar/scripts/openvpn3-toggle.sh",
-	    "interval": 5,
-	    "return-type": "json",
-	    "tooltip": true,
-	    "format": "{}" 
     },
 	"custom/screen-recorder": {
 	    "exec": "$HOME/.config/waybar/scripts/screen-recorder.sh status",

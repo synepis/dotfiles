@@ -1,0 +1,21 @@
+# Example make.conf, tune it for the specific machine
+
+COMMON_FLAGS="-march=native -O2 -pipe"
+CFLAGS="${COMMON_FLAGS}"
+CXXFLAGS="${COMMON_FLAGS}"
+FCFLAGS="${COMMON_FLAGS}"
+FFLAGS="${COMMON_FLAGS}"
+RUSTFLAGS="-C target-cpu=native"
+
+MAKEOPTS="-j12 -l12"
+EMERGE_DEFAULT_OPTS="--ask --verbose"
+
+VIDEO_CARDS="amdgpu radeonsi"
+
+ACCEPT_LICENSE="*"
+
+USE="elogind wayland pipewire pulseaudio"
+
+FEATURES="getbinpkg binpkg-request-signature"
+
+LC_MESSAGES=C.utf8

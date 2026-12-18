@@ -1,0 +1,23 @@
+# @base: everything installed in the chroot, before the first boot
+# (installation guide, steps 7, 10, 11): boot, a usable console, dotfiles bootstrap.
+# Only ::gentoo packages: overlays are added after the first boot.
+# Order matters during the install: cryptsetup and btrfs-progs before the kernel,
+# so dracut puts them into the UKI's initramfs (the guide installs them first).
+
+app-admin/doas
+app-admin/stow
+app-admin/sysklogd
+app-editors/neovim
+app-eselect/eselect-repository
+app-shells/zsh
+dev-vcs/git
+net-firewall/nftables
+net-misc/chrony
+net-misc/dhcpcd
+sys-apps/dbus
+sys-auth/elogind
+sys-boot/refind
+sys-fs/btrfs-progs
+sys-fs/cryptsetup
+sys-kernel/gentoo-kernel-bin
+sys-kernel/linux-firmware

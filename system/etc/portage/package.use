@@ -1,0 +1,22 @@
+app-admin/doas persist
+app-crypt/gcr gtk
+dev-cpp/cairomm X
+dev-cpp/gtkmm X
+dev-libs/libdbusmenu gtk3
+gui-apps/swaybg gdk-pixbuf
+gui-apps/waybar network pulseaudio tray mpris
+media-libs/freetype harfbuzz
+media-libs/libglvnd X
+media-libs/libpulse X
+media-libs/libsdl3 wayland opengl vulkan pipewire
+media-libs/mesa wayland vulkan vaapi
+media-plugins/alsa-plugins pulseaudio
+media-video/ffmpeg vaapi vulkan
+media-video/mpv wayland pipewire vaapi vulkan lua -X -pulseaudio -alsa
+media-video/pipewire dbus pipewire-alsa sound-server
+sys-apps/systemd-utils boot kernel-install
+sys-kernel/installkernel dracut uki refind
+www-client/librewolf-bin wayland
+x11-libs/cairo X
+x11-libs/gdk-pixbuf jpeg
+x11-libs/gtk+ wayland

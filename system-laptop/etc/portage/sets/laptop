@@ -1,0 +1,4 @@
+# @laptop: laptop-only packages (installed with `sys-sync ~/dotfiles/system-laptop`).
+
+net-wireless/iwd
+sys-power/upower

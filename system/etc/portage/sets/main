@@ -1,0 +1,69 @@
+# @main: everything else, installed in one go after the first boot, once the
+# overlays are added.
+
+# Graphical session: login, Sway and its tools
+gui-apps/grim
+gui-apps/slurp
+gui-apps/swaybg
+gui-apps/swayidle
+gui-apps/swaylock
+gui-apps/tuigreet
+gui-apps/waybar
+gui-apps/wl-clipboard
+gui-apps/wofi
+gui-libs/greetd
+gui-terms/foot
+gui-wm/sway
+
+# Fonts
+media-fonts/fontawesome
+media-fonts/noto
+media-fonts/noto-emoji
+media-fonts/symbols-nerd-font
+
+# Sound
+media-sound/pavucontrol
+media-video/pipewire
+media-video/wireplumber
+
+# Shell and terminal tools
+app-arch/zip
+app-shells/fzf
+app-shells/starship
+app-text/tree
+dev-util/git-delta
+dev-util/smem
+dev-vcs/lazygit-bin
+sys-apps/fd
+sys-apps/ripgrep
+sys-process/htop
+
+# Desktop applications
+media-video/mpv
+net-im/signal-desktop-bin
+www-client/librewolf-bin
+xfce-base/thunar
+app-text/zathura
+app-text/zathura-pdf-poppler
+
+# Neovim tooling (neovim itself is in @base)
+dev-util/lua-language-server-bin
+dev-util/pyrefly-bin
+dev-util/ruff-bin
+dev-util/stylua-bin
+dev-util/tree-sitter-cli
+dev-util/zls-bin
+
+# Languages, toolchains, debugging
+dev-db/sqlite
+dev-debug/gdb
+dev-lang/zig-bin
+
+# Project libraries (md viewer)
+media-libs/libsdl3
+media-libs/sdl3-ttf
+
+# Gentoo: ebuilds and overlay
+app-portage/genlop
+dev-util/pkgcheck
+dev-util/pkgdev

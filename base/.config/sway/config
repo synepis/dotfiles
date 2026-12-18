@@ -45,18 +45,7 @@ exec_always {
 }
 
 ### Idle configuration
-#
-# Example configuration:
-#
-exec swayidle -w \
-         timeout 300 'swaylock -f -c 000000 -i $wallpaper' \
-         timeout 600 'swaymsg "output * power off"' resume 'swaymsg "output * power on"' \
-         before-sleep 'swaylock -f -c 000000'
-
-#
-# This will lock your screen after 300 seconds of inactivity, then turn off
-# your displays after another 300 seconds, and turn your screens back on when
-# resumed. It will also lock your screen before your computer goes to sleep.
+exec ~/.local/bin/sway-idle $wallpaper
 
 ### Input configuration
 #
@@ -308,12 +297,8 @@ bindsym $mod+s mode "split"; exec $split_hightlight_cmd
 # Locking of the screen
 bindsym $mod+o exec "swaylock -i $wallpaper" 
 
-# Network Applet
-exec nm-applet
-
 # Always open the calculator in floating mode
 for_window [app_id="org.gnome.Calculator"] floating enable
-
 
 # Always open the calculator in floating mode
 for_window [app_id="org.pulseaudio.pavucontrol"] floating enable
@@ -330,5 +315,5 @@ input "9639:64097:Compx_2.4G_Receiver_Mouse" {
     accel_profile flat
 }
 
-
+# Sound via pipewire
 exec gentoo-pipewire-launcher restart

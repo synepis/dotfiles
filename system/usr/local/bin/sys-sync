@@ -1,0 +1,68 @@
+#!/bin/sh
+# sys-sync: copy a dotfiles "system" tree into / as root-owned files.
+#
+# Usage (as root):  doas sys-sync <dir>
+#   e.g. `doas sys-sync ~/dotfiles/system`, `doas sys-sync ~/dotfiles/system-laptop`
+#
+# This script installs itself: it lives in the dotfiles as
+# system/usr/local/bin/sys-sync and ends up root-owned in /usr/local/bin.
+# First run (before it's installed):
+#   doas sh ~/dotfiles/system/usr/local/bin/sys-sync ~/dotfiles/system
+#
+# For every file that differs from the one in /, it shows a diff and asks
+# before installing it. Executable files are installed 755, everything else 644,
+# all owned by root:root. Symlinks in the repo are ignored. Nothing in / is ever
+# deleted: a file removed from the repo has to be removed from / by hand.
+#
+# Follow-up steps (e.g. reloading nftables) are not run
+
+set -eu
+
+if [ $# -ne 1 ]; then
+    echo "usage: doas sys-sync <dir>" >&2
+    exit 1
+fi
+src=$1
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "sys-sync must run as root: doas sys-sync <dir>" >&2
+    exit 1
+fi
+
+if [ ! -d "$src" ]; then
+    echo "no such directory: $src" >&2
+    exit 1
+fi
+src=$(realpath "$src")
+
+cd "$src"
+find . -type f | sort | while IFS= read -r rel; do
+    rel=${rel#./}
+    from="$src/$rel"
+    to="/$rel"
+
+    # already identical: nothing to do
+    if [ -e "$to" ] && cmp -s "$from" "$to"; then
+        continue
+    fi
+
+    echo
+    echo "==> $to"
+    if [ -e "$to" ]; then
+        # "-" lines: what is in / now, "+" lines: what the repo has
+        diff -u "$to" "$from" || true
+    else
+        echo "(new file)"
+    fi
+
+    printf 'install %s? [y/N] ' "$to"
+    read -r answer < /dev/tty
+    case $answer in
+        y|Y) ;;
+        *) echo "skipped"; continue ;;
+    esac
+
+    if [ -x "$from" ]; then mode=755; else mode=644; fi
+    install -D -m "$mode" -o root -g root "$from" "$to"
+    echo "installed $to ($mode)"
+done

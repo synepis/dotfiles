@@ -122,35 +122,12 @@ alias gc="git commit"
 alias gcm="git commit -am"
 alias gco="git checkout"
 
-#Docker
-alias dup="docker compose up"
-alias ddown="docker compose down -v"
-
-# Samba drive
-alias samba-on="sudo systemctl start smb nmb"
-alias samba-off="sudo systemctl stop smb nmb"
-
 # Local binaries
 export PATH=$PATH:$HOME/.local/bin
 
-# Golang
-export PATH=$PATH:/usr/local/go/bin
-
 # Zig
-export PATH=$PATH:"$HOME/sdk/zig-x86_64-linux-0.16.0/"
 export ZIG_LOCAL_CACHE_DIR="$HOME/.cache/zig-local"
 
 # Python
 export PYTHONPYCACHEPREFIX="$HOME/.cache/pycache"
-
-# Custom for this computer
-source ~/.zshrc_local
-
-export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
-[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
-
-#THIS MUST BE AT THE END OF THE FILE FOR SDKMAN TO WORK!!!
-export SDKMAN_DIR="$HOME/.sdkman"
-[[ -s "$HOME/.sdkman/bin/sdkman-init.sh" ]] && source "$HOME/.sdkman/bin/sdkman-init.sh"
 
