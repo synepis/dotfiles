@@ -1,0 +1,12 @@
+#!/sbin/openrc-run
+
+description="greetd login manager"
+command="/usr/bin/greetd"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+
+depend() {
+	need localmount
+	after elogind dbus
+	use logger
+}
