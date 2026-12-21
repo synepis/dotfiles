@@ -8,6 +8,7 @@ app-admin/doas
 app-admin/stow
 app-admin/sysklogd
 app-editors/neovim
+app-editors/nano
 app-eselect/eselect-repository
 app-shells/zsh
 dev-vcs/git
