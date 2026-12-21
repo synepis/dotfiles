@@ -39,12 +39,12 @@ sys-apps/ripgrep
 sys-process/htop
 
 # Desktop applications
+app-text/zathura
+app-text/zathura-pdf-poppler
 media-video/mpv
 net-im/signal-desktop-bin
 www-client/librewolf-bin
 xfce-base/thunar
-app-text/zathura
-app-text/zathura-pdf-poppler
 
 # Neovim tooling (neovim itself is in @base)
 dev-util/lua-language-server-bin

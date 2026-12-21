@@ -14,7 +14,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-snap_dir=${SNAP_DIR:-/.snapshots}
+snap_dir=${SNAP_DIR:-/snapshots}
 keep_recent=${KEEP_RECENT:-5}
 keep_days=${KEEP_DAYS:-14}
 root_keep_weeks=${ROOT_KEEP_WEEKS:-8}
