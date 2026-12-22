@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""List newer GitHub releases for the ebuilds in an overlay.
+
+Only reports, never changes anything. For every package it takes the newest
+ebuild, reads the GitHub repository from SRC_URI (or from metadata.xml if
+SRC_URI isn't a GitHub release) and compares it with the latest release.
+"""
+
+import argparse
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_OVERLAY = "/var/db/repos/user_repo"
+API_URL = "https://api.github.com/repos/{repo}/releases/latest"
+
+# https://github.com/<owner>/<name>/releases/download/<tag>/<file>
+RELEASE_URL = re.compile(
+    r"https://github\.com/([^/\s]+/[^/\s]+)/releases/download/([^/\s]+)/([^/\s\"')]+)"
+)
+PLAIN_VERSION = re.compile(r"\d+(\.\d+)*")
+
+
+class CheckError(Exception):
+    """A package that can't be checked; the message says why."""
+
+
+def version_key(version):
+    """'0.10.0' -> (0, 10, 0), so that 0.10.0 sorts after 0.9.0."""
+    if not PLAIN_VERSION.fullmatch(version):
+        raise CheckError(f"can't compare version '{version}', check by hand")
+    return tuple(int(part) for part in version.split("."))
+
+
+def newest_ebuild(package_dir):
+    """Return (version, path) of the newest ebuild, or None if there is none."""
+    found = []
+    for path in package_dir.glob("*.ebuild"):
+        version = path.stem.removeprefix(package_dir.name + "-")
+        version = re.sub(r"-r\d+$", "", version)  # 1.2.3-r1 -> 1.2.3
+        if version != "9999":  # live ebuild, has no releases
+            found.append((version_key(version), version, path))
+    if not found:
+        return None
+    _, version, path = max(found)
+    return version, path
+
+
+def expand(text, package_name, version):
+    """Fill in the ebuild variables that can appear in a download address."""
+    values = {"P": f"{package_name}-{version}", "PN": package_name, "PV": version}
+    for name, value in values.items():
+        text = text.replace("${%s}" % name, value)
+    if "$" in text:
+        raise CheckError(f"unknown variable in SRC_URI: {text}")
+    return text
+
+
+def repo_from_metadata(package_dir):
+    metadata = package_dir / "metadata.xml"
+    if metadata.exists():
+        for remote_id in ET.parse(metadata).iter("remote-id"):
+            if remote_id.get("type") == "github" and remote_id.text:
+                return remote_id.text.strip()
+    raise CheckError("no GitHub repository in SRC_URI or metadata.xml")
+
+
+def fetch_latest_release(repo):
+    request = urllib.request.Request(
+        API_URL.format(repo=repo),
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "overlay-check"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        reasons = {
+            403: "GitHub refused (rate limit?), try again in an hour",
+            404: f"{repo} has no releases, or was moved or deleted",
+            429: "GitHub rate limit reached, try again in an hour",
+        }
+        raise CheckError(reasons.get(error.code, f"GitHub answered HTTP {error.code}"))
+    except (OSError, ValueError) as error:
+        raise CheckError(f"can't reach GitHub: {error}")
+
+
+def version_from_tag(tag, tag_template):
+    """'v1.2.3' with template 'v${PV}' -> '1.2.3'."""
+    if tag_template is None:  # repository came from metadata.xml
+        return tag.removeprefix("v")
+    prefix, separator, suffix = tag_template.partition("${PV}")
+    if not separator:
+        raise CheckError(f"SRC_URI has a fixed tag '{tag_template}', use ${{PV}}")
+    if not (tag.startswith(prefix) and tag.endswith(suffix)):
+        raise CheckError(f"tag '{tag}' doesn't look like '{tag_template}' any more")
+    return tag[len(prefix) : len(tag) - len(suffix)]
+
+
+def check_package(package_dir, min_age):
+    """Return (status, message); status is 'ok', 'new' or 'wait'."""
+    newest = newest_ebuild(package_dir)
+    if newest is None:
+        return "ok", "no versioned ebuild"
+    version, ebuild = newest
+
+    downloads = RELEASE_URL.findall(ebuild.read_text())
+    if downloads:
+        repo, tag_template, _ = downloads[0]
+    else:
+        repo, tag_template = repo_from_metadata(package_dir), None
+
+    release = fetch_latest_release(repo)
+    latest = version_from_tag(release["tag_name"], tag_template)
+    if version_key(latest) <= version_key(version):
+        return "ok", version
+
+    published = datetime.fromisoformat(release["published_at"].replace("Z", "+00:00"))
+    age = (datetime.now(timezone.utc) - published).days
+    message = f"{version} -> {latest}  ({age} days old)  {release['html_url']}"
+
+    # does the release have the files the bumped ebuild would download?
+    uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
+    for file_repo, _, file_template in downloads:
+        file_name = expand(file_template, package_dir.name, latest)
+        if file_repo == repo and file_name not in uploaded:
+            raise CheckError(f"{message}\n    file missing from the release: {file_name}")
+
+    return ("wait" if age < min_age else "new"), message
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("packages", nargs="*", help="only check these, e.g. ruff-bin")
+    parser.add_argument("--overlay", type=Path, default=Path(DEFAULT_OVERLAY))
+    parser.add_argument("--min-age", type=int, default=7, metavar="DAYS",
+                        help="mark releases younger than this as WAIT (default: 3)")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="also list packages that are up to date")
+    args = parser.parse_args()
+
+    package_dirs = sorted({path.parent for path in args.overlay.glob("*/*/*.ebuild")})
+    if not package_dirs:
+        sys.exit(f"no ebuilds found in {args.overlay}")
+    if args.packages:
+        unknown = set(args.packages) - {path.name for path in package_dirs}
+        if unknown:
+            sys.exit(f"not in the overlay: {', '.join(sorted(unknown))}")
+        package_dirs = [path for path in package_dirs if path.name in args.packages]
+
+    counts = {"ok": 0, "new": 0, "wait": 0, "error": 0}
+    for package_dir in package_dirs:
+        try:
+            status, message = check_package(package_dir, args.min_age)
+        except CheckError as error:
+            status, message = "error", str(error)
+        counts[status] += 1
+        if status != "ok" or args.verbose:
+            print(f"{status.upper():5}  {package_dir.name}  {message}")
+
+    print(f"{len(package_dirs)} checked: {counts['new']} new, {counts['wait']} too recent, "
+          f"{counts['ok']} up to date, {counts['error']} failed")
+    return 1 if counts["error"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
