@@ -12,6 +12,7 @@ media-libs/libsdl3 wayland opengl vulkan pipewire
 media-libs/mesa wayland vulkan vaapi
 media-plugins/alsa-plugins pulseaudio
 media-video/ffmpeg vaapi vulkan
+media-video/ffmpeg-compat x264
 media-video/mpv wayland pipewire vaapi vulkan lua -X -pulseaudio -alsa
 media-video/pipewire dbus pipewire-alsa sound-server
 sys-apps/systemd-utils boot kernel-install
