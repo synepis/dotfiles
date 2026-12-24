@@ -28,25 +28,9 @@
         "battery",
         "pulseaudio",
         "clock",
-        "tray"
+        "tray",
+		"custom/power",
     ],
-    // Modules configuration
-    // "sway/workspaces": {
-    //     "disable-scroll": true,
-    //     "all-outputs": true,
-    //     "warp-on-scroll": false,
-    //     "format": "{name}: {icon}",
-    //     "format-icons": {
-    //         "1": "",
-    //         "2": "",
-    //         "3": "",
-    //         "4": "",
-    //         "5": "",
-    //         "urgent": "",
-    //         "focused": "",
-    //         "default": ""
-    //     }
-    // },
     "keyboard-state": {
         "numlock": true,
         "capslock": true,
@@ -65,6 +49,10 @@
         "format-icons": ["", ""],
         "tooltip": true,
         "tooltip-format": "{app}: {title}"
+    },
+    "sway/language": {
+        "format": "{short}",
+         "on-click": "swaymsg input type:keyboard xkb_switch_layout next"
     },
     "idle_inhibitor": {
         "format": "{icon}",
@@ -112,8 +100,8 @@
     "backlight": {
         "format": "{percent}% {icon}",
         "format-icons": ["🌑", "🌘", "🌗", "🌖", "🌕"],
-	    "on-scroll-up": "~/.config/waybar/scripts/backlight.sh +2",
-	    "on-scroll-down": "~/.config/waybar/scripts/backlight.sh -2",
+	    "on-scroll-up": "~/.local/bin/backlight +2",
+	    "on-scroll-down": "~/.local/bin/backlight -2",
     },
     "battery": {
         "states": {
@@ -173,22 +161,21 @@
         "on-click": "pavucontrol"
     },
     "custom/power": {
-        "format" : "⏻ ",
-		"tooltip": false,
-		"menu": "on-click",
-		"menu-file": "$HOME/.config/waybar/power_menu.xml", // Menu file in resources folder
-		"menu-actions": {
-			"shutdown": "shutdown",
-			"reboot": "reboot",
-			"suspend": "systemctl suspend",
-			"hibernate": "systemctl hibernate"
-		}
+        "format": "⏻",
+        "tooltip": false,
+        "menu": "on-click",
+        "menu-file": "~/.config/waybar/power_menu.xml",
+        "menu-actions": {
+            "lock": "swaylock -f -i ~/Pictures/background.jpg",
+            "suspend": "loginctl suspend",
+            "reboot": "loginctl reboot",
+            "shutdown": "loginctl poweroff"
+        }
     },
 	"custom/screen-recorder": {
-	    "exec": "$HOME/.config/waybar/scripts/screen-recorder.sh status",
-		"on-click": "$HOME/.config/waybar/scripts/screen-recorder.sh toggle",
+	    "exec": "~/.local/bin/screen-record status ~/Videos/screen-recordings",
+	    "on-click": "~/.local/bin/screen-record toggle ~/Videos/screen-recordings",
 		"interval": 1,
-		"format": {},
 		"return-type": "json"
 	}
 }

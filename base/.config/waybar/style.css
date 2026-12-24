@@ -97,6 +97,8 @@ button:hover {
 #language,
 #custom-openvpn,
 #custom-screen-recorder,
+#custom-power,
+#custom-language,
 #mpd {
     padding: 0 10px;
     color: #ffffff;
@@ -294,4 +296,22 @@ background-color: transparent;
     100% {
         opacity: 1;
     }
+}
+
+menu {
+    padding: 10px 10px;
+    color: #ffffff;
+    border-radius: 7px;
+    margin-bottom: 5px;
+    background-color: #343434;
+}
+
+menuitem:hover {
+    background: #868989;
+}
+
+menu separator {
+    background-color: #575268;
+    min-height: 1px;
+    margin: 4px 8px;
 }

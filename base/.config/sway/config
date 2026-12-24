@@ -200,9 +200,10 @@ exec ~/.local/bin/sway-idle $wallpaper
     bindsym $mod+minus scratchpad show
 
 # Swap Escape and Caps Lock
-	input * {
-		xkb_options caps:swapescape
-	}
+input type:keyboard {
+    xkb_layout us,hr
+    xkb_options caps:swapescape
+}
 
 #
 # Resizing containers:
@@ -239,10 +240,10 @@ bindsym $mod+r mode "resize"
     # Special keys to adjust brightness via brightnessctl
     bindsym --locked XF86MonBrightnessDown exec brightnessctl set 5%-
     bindsym --locked XF86MonBrightnessUp exec brightnessctl set 5%+
-    # Screenshots
-    # bindsym Print exec --no-startup-id flameshot gui
-    bindsym Print exec --no-startup-id ~/.config/waybar/scripts/screenshot.sh ~/Pictures/screenshots
-    bindsym Shift+Print exec --no-startup-id ~/.config/waybar/scripts/screen-recorder.sh toggle ~/Videos/screen-recordings 
+    # Screenshots & recording
+    bindsym Print exec --no-startup-id ~/.local/bin/screen-shot area ~/Pictures/screenshots
+    bindsym Ctrl+Print exec --no-startup-id ~/.local/bin/screen-shot fullscreen ~/Pictures/screenshots
+    bindsym Shift+Print exec --no-startup-id ~/.local/bin/screen-record toggle ~/Videos/screen-recordings
 
 # Colors
 

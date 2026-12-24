@@ -1,0 +1,30 @@
+#!/bin/bash
+
+mode=$1
+directory=${2:-$HOME/Pictures/screenshots}
+
+[[ "${directory}" != */ ]] && directory+="/"
+
+filename="screenshot_"
+filename+=$(date +%F_%H-%M-%S)
+filename+=".png"
+
+filepath=$directory
+filepath+=$filename
+
+
+mkdir -p "$directory"
+
+case $mode in
+    "area")
+        region=$(slurp) || exit 0
+        grim -g "$region" "$filepath"
+    ;;
+    "fullscreen")
+        grim "$filepath"
+    ;;
+    *)
+		echo "Usage: $0 {area|fullscreen}"
+		exit 1
+esac
+

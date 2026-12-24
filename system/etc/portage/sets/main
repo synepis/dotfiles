@@ -42,6 +42,7 @@ sys-process/htop
 # Desktop applications
 app-text/zathura
 app-text/zathura-pdf-poppler
+media-gfx/imv
 media-video/mpv
 net-im/signal-desktop-bin
 www-client/librewolf-bin

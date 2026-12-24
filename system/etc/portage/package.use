@@ -5,6 +5,7 @@ dev-cpp/gtkmm X
 dev-libs/libdbusmenu gtk3
 gui-apps/swaybg gdk-pixbuf
 gui-apps/waybar network pulseaudio tray mpris
+media-gfx/imv -X gif svg tiff webp
 media-libs/freetype harfbuzz
 media-libs/libglvnd X
 media-libs/libpulse X

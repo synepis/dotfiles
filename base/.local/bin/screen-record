@@ -1,10 +1,9 @@
 #!/bin/bash
 
-SAVE_DIR=$2
-mkdir -p "$SAVE_DIR"
+save_dir=$2
 
 filename="screen_recording_"
-filename+=$(date +%F_%H-%M-%S) 
+filename+=$(date +%F_%H-%M-%S)
 filename+=".mp4"
 
 case $1 in
@@ -21,8 +20,11 @@ case $1 in
         if pgrep -x "wf-recorder" > /dev/null; then
             killall -s SIGINT wf-recorder
         else
-            FILENAME="$SAVE_DIR/$filename"
-            (wf-recorder -g "$(slurp)" -f "$FILENAME" &)
+            # Selection cancelled: don't record (wf-recorder would take the whole output)
+            region=$(slurp) || exit 0
+            mkdir -p "$save_dir"
+            filename="$save_dir/$filename"
+            (wf-recorder -g "$region" -f "$filename" &)
         fi
 		;;
 	*)
