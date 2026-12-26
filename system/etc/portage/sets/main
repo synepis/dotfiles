@@ -31,6 +31,8 @@ media-video/wireplumber
 app-arch/zip
 app-shells/fzf
 app-shells/starship
+app-shells/zsh-syntax-highlighting
+app-shells/zsh-autosuggestions
 app-text/tree
 dev-util/git-delta
 dev-util/smem

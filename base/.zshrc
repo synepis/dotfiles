@@ -18,10 +18,13 @@ zle -N edit-command-line
 bindkey '^E' edit-command-line
 
 # Plugins
-# git clone https://github.com/zsh-users/zsh-autosuggestions ~/.zsh/zsh-autosuggestions
-source ~/.zsh/zsh-autosuggestions/zsh-autosuggestions.zsh
-# git clone https://github.com/zsh-users/zsh-syntax-highlighting ~/.zsh/zsh-syntax-highlighting
-source ~/.zsh/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+source /usr/share/zsh/site-functions/zsh-autosuggestions.zsh
+source /usr/share/zsh/site-functions/zsh-syntax-highlighting.zsh
+# Alternatively use these sources
+#   git clone https://github.com/zsh-users/zsh-autosuggestions ~/.zsh/zsh-autosuggestions
+#   git clone https://github.com/zsh-users/zsh-syntax-highlighting ~/.zsh/zsh-syntax-highlighting
+#   source ~/.zsh/zsh-autosuggestions/zsh-autosuggestions.zsh
+#   source ~/.zsh/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 
 # --- VI mode setup ---
 bindkey -v # vi mode 
