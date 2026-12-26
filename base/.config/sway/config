@@ -282,6 +282,9 @@ mode "keyboard_mode" {
 	bindsym Escape mode "default"
 }
 
+# Ability to rotate layouts while locked
+bindsym --locked $mod+space input type:keyboard xkb_switch_layout next
+
 # Split mode
 set $split_hightlight_cmd "swaymsg 'client.focused #cccccc #777777 #FFFFFF #00ff00 #5F676A'"
 set $split_unhightlight_cmd "swaymsg 'client.focused #cccccc #777777 #FFFFFF #5F676A #5F676A'"
