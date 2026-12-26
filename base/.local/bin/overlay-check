@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""List newer GitHub releases for the ebuilds in an overlay.
+"""List newer GitHub versions for the ebuilds in an overlay.
 
 Only reports, never changes anything. For every package it takes the newest
-ebuild, reads the GitHub repository from SRC_URI (or from metadata.xml if
-SRC_URI isn't a GitHub release) and compares it with the latest release.
+ebuild and lets SRC_URI decide what to compare it with:
+
+  .../releases/download/<tag>/<file>  the latest release
+  .../archive/<tag>.tar.gz            the highest version among the tags
+  anything else                       the latest release of the repository
+                                      named in metadata.xml
 """
 
 import argparse
@@ -17,11 +21,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_OVERLAY = "/var/db/repos/user_repo"
-API_URL = "https://api.github.com/repos/{repo}/releases/latest"
+RELEASE_API_URL = "https://api.github.com/repos/{repo}/releases/latest"
+TAGS_API_URL = "https://api.github.com/repos/{repo}/tags?per_page=100"
 
 # https://github.com/<owner>/<name>/releases/download/<tag>/<file>
 RELEASE_URL = re.compile(
     r"https://github\.com/([^/\s]+/[^/\s]+)/releases/download/([^/\s]+)/([^/\s\"')]+)"
+)
+# https://github.com/<owner>/<name>/archive/[refs/tags/]<tag>.tar.gz
+ARCHIVE_URL = re.compile(
+    r"https://github\.com/([^/\s]+/[^/\s]+)/archive/(?:refs/tags/)?([^\s\"')]+?)\.(?:tar\.gz|zip)"
 )
 PLAIN_VERSION = re.compile(r"\d+(\.\d+)*")
 
@@ -70,9 +79,9 @@ def repo_from_metadata(package_dir):
     raise CheckError("no GitHub repository in SRC_URI or metadata.xml")
 
 
-def fetch_latest_release(repo):
+def fetch_json(url, not_found):
     request = urllib.request.Request(
-        API_URL.format(repo=repo),
+        url,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "overlay-check"},
     )
     try:
@@ -81,12 +90,22 @@ def fetch_latest_release(repo):
     except urllib.error.HTTPError as error:
         reasons = {
             403: "GitHub refused (rate limit?), try again in an hour",
-            404: f"{repo} has no releases, or was moved or deleted",
+            404: not_found,
             429: "GitHub rate limit reached, try again in an hour",
         }
         raise CheckError(reasons.get(error.code, f"GitHub answered HTTP {error.code}"))
     except (OSError, ValueError) as error:
         raise CheckError(f"can't reach GitHub: {error}")
+
+
+def fetch_latest_release(repo):
+    return fetch_json(RELEASE_API_URL.format(repo=repo),
+                      f"{repo} has no releases, or was moved or deleted")
+
+
+def age_in_days(timestamp):
+    date = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    return (datetime.now(timezone.utc) - date).days
 
 
 def version_from_tag(tag, tag_template):
@@ -101,6 +120,33 @@ def version_from_tag(tag, tag_template):
     return tag[len(prefix) : len(tag) - len(suffix)]
 
 
+def check_tags(repo, tag_template, version, min_age):
+    """Like check_package, for an ebuild that downloads a tag's source archive."""
+    if "${PV}" not in tag_template:
+        raise CheckError(f"SRC_URI has a fixed tag '{tag_template}', use ${{PV}}")
+
+    # GitHub doesn't sort tags by version, and some aren't versions at all
+    found = []
+    for tag in fetch_json(TAGS_API_URL.format(repo=repo), f"{repo} was moved or deleted"):
+        try:
+            tag_version = version_from_tag(tag["name"], tag_template)
+            found.append((version_key(tag_version), tag_version, tag))
+        except CheckError:
+            continue  # other tag format, or a pre-release such as v1.0-rc1
+    if not found:
+        raise CheckError(f"{repo} has no tags that look like '{tag_template}'")
+
+    latest_key, latest, tag = max(found, key=lambda item: item[0])
+    if latest_key <= version_key(version):
+        return "ok", version
+
+    # tags have no date of their own, so use the date of the tagged commit
+    commit = fetch_json(tag["commit"]["url"], f"no commit for tag {tag['name']}")
+    age = age_in_days(commit["commit"]["committer"]["date"])
+    url = f"https://github.com/{repo}/tree/{tag['name']}"
+    return ("wait" if age < min_age else "new"), f"{version} -> {latest}  ({age} days old)  {url}"
+
+
 def check_package(package_dir, min_age):
     """Return (status, message); status is 'ok', 'new' or 'wait'."""
     newest = newest_ebuild(package_dir)
@@ -108,9 +154,14 @@ def check_package(package_dir, min_age):
         return "ok", "no versioned ebuild"
     version, ebuild = newest
 
-    downloads = RELEASE_URL.findall(ebuild.read_text())
+    ebuild_text = ebuild.read_text()
+    downloads = RELEASE_URL.findall(ebuild_text)
+    archives = ARCHIVE_URL.findall(ebuild_text)
     if downloads:
         repo, tag_template, _ = downloads[0]
+    elif archives:
+        repo, tag_template = archives[0]
+        return check_tags(repo, tag_template, version, min_age)
     else:
         repo, tag_template = repo_from_metadata(package_dir), None
 
@@ -119,8 +170,7 @@ def check_package(package_dir, min_age):
     if version_key(latest) <= version_key(version):
         return "ok", version
 
-    published = datetime.fromisoformat(release["published_at"].replace("Z", "+00:00"))
-    age = (datetime.now(timezone.utc) - published).days
+    age = age_in_days(release["published_at"])
     message = f"{version} -> {latest}  ({age} days old)  {release['html_url']}"
 
     # does the release have the files the bumped ebuild would download?
