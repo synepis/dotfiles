@@ -2,11 +2,44 @@ local M = {}
 
 -- How long the cursor has to rest on a file or commit before its diff is shown.
 local preview_delay_ms = 50
+-- How long after that its diff gets syntax highlighting. That's the slowest part of
+-- showing a diff, so it's not worth it for diffs you scroll past.
+local highlight_delay_ms = 200
 
-local max_commits = 100
+-- How many commits to load at first. "Load more" doubles it each time.
+local first_commit_limit = 1000
+-- If that's more than this, you see this many right away. The rest is loaded in the
+-- background and takes their place, in pieces of at most this long.
+local first_batch = 500
+local max_pause_ms = 8
+-- Selecting an old branch in the graph loads commits until it's there, but not more
+-- than this.
+local max_automatic_limit = 10000
+
+-- Commits that are on one of these are never shown as part of another branch, and the
+-- graph keeps its first lane for them.
+local main_branches = { "main", "master" }
+
+-- With a Nerd Font you could use "\u{f417}" and "\u{f419}", for example.
+local commit_symbol = "●"
+local merge_symbol = "○"
 
 -- Stands for your uncommitted changes in the list of commits.
-local uncommitted = { id = "uncommitted" }
+local uncommitted = { id = "uncommitted", is_uncounted = true }
+
+-- Stands for your stashes in the list of branches, as if they were the commits of
+-- a branch. That's almost true: a stash is a commit, it just isn't on a branch.
+local stashes = { id = "stashes", is_uncounted = true }
+
+-- The last line of the commits, if there are more.
+local load_more = { id = "load_more", is_uncounted = true }
+
+-- What's selected if the list of commits is empty.
+local no_commit = { id = "none" }
+
+-- What we ask "git log" for, see parse_commits(). %x00 can't be part of a name.
+local commit_format = "--format=%h%x00%H%x00%P%x00%cn%x00%an%x00%cd%x00"
+local commit_date_format = "--date=format-local:%Y-%m-%d %H:%M"
 
 local namespace = vim.api.nvim_create_namespace("gitview")
 local selection_namespace = vim.api.nvim_create_namespace("gitview_selection")
@@ -15,6 +48,7 @@ local selection_namespace = vim.api.nvim_create_namespace("gitview_selection")
 local state = {
 	root = nil, -- repository root, git commands run from here
 	tab = nil, -- our tabpage
+	foldmethod = "manual", -- of the window you came from
 
 	-- The lists on the left. Selecting a branch shows its commits, selecting a
 	-- commit shows its files. Each has:
@@ -24,12 +58,49 @@ local state = {
 	--   sections   see set_list()
 	--   last_line  where the cursor was before it last moved
 	files = { name = "files", items = {}, last_line = 1 },
-	commits = { name = "commits", items = {}, last_line = 1 },
-	branches = { name = "branches", items = {}, last_line = 1 },
+	-- These two have tabs, so they also have:
+	--   tabs, tab     the names of the tabs, and which one is open
+	--   hides_tabs    true if the tabs don't apply to what's in the list
+	-- And commits has, only for the graph:
+	--   ref_lines     id of a branch -> line of its latest commit
+	-- And for both tabs:
+	--   content       the commits that are in the list now, see load_commits()
+	--   shown         which of the loads below is in the list
+	--   loads         tab -> what was last loaded for it, so you can switch back without
+	--                 loading it again. Also kept when you close the UI. It has:
+	--                   description  if this is still the same, so are the commits
+	--                   content      the commits, see load_commits()
+	--                   task         loads the rest in the background, nil if that's done
+	--   when_loaded   what to do once everything is loaded, see when_loaded()
+	-- "branch" shows the commits of the selected branch, "graph" those of all branches.
+	commits = {
+		name = "commits",
+		items = {},
+		last_line = 1,
+		tabs = { "branch", "graph" },
+		tab = "branch",
+		loads = {},
+	},
+	--   selected_ids  tab -> what to select when you go back to it
+	branches = {
+		name = "branches",
+		items = {},
+		last_line = 1,
+		tabs = { "local", "remote" },
+		tab = "local",
+		selected_ids = {},
+	},
 	active_list = nil, -- the list you were in last
+	is_text_mode = false, -- see "Modes"
+	commit_draft = nil, -- a commit message you didn't use yet
+	is_committing = false,
+	pane_keys = nil, -- { buf = ..., replaced = {...} }, see update_pane_keys()
 	branch = nil, -- whose commits are listed, nil if there are no branches yet
-	commit = nil, -- whose files are listed, can be uncommitted
+	commit = nil, -- whose files are listed, can be uncommitted or no_commit
+	filters = {}, -- which commits to show: key of a filter_field -> what you typed
+	commit_limit = first_commit_limit,
 	lists_width = 40, -- also follows your resizing
+	narrow_width = nil, -- lists_width before you widened the lists, nil if you didn't
 
 	-- The diff. Each pane has:
 	--   win, buf
@@ -41,19 +112,150 @@ local state = {
 	conflict_view = nil, -- see "Conflicts"
 }
 
+-- 0. Background work ----------------------------------------------------------
+--
+-- Neovim runs one piece of Lua at a time, and you can't do anything until it's done. So
+-- something slow has to stop now and then. A coroutine is a function that can do that:
+-- it stops at coroutine.yield(), and coroutine.resume() continues it from there.
+--
+-- Functions that may be slow call pause() in their loops. That does nothing if they're
+-- called normally, so they don't have to know whether they're in the background.
+
+local running_task = nil
+
+-- Runs a function in the background. Returns a task, for cancel_task().
+local function start_task(work)
+	local task = { thread = coroutine.create(work) }
+	local function continue()
+		if task.is_cancelled then
+			return
+		end
+		task.pause_at = vim.uv.hrtime() + max_pause_ms * 1e6
+		running_task = task
+		local ok, message = coroutine.resume(task.thread)
+		running_task = nil
+		if not ok then
+			error(debug.traceback(task.thread, message))
+		end
+		if coroutine.status(task.thread) ~= "dead" then
+			vim.defer_fn(continue, 1) -- Neovim handles your keys first
+		end
+	end
+	vim.schedule(continue)
+	return task
+end
+
+local function cancel_task(task)
+	if task then
+		task.is_cancelled = true
+		if task.process then
+			task.process:kill("sigterm")
+		end
+	end
+end
+
+local function pause()
+	if running_task and vim.uv.hrtime() > running_task.pause_at then
+		coroutine.yield()
+	end
+end
+
+-- Gives back the memory we don't need anymore. Lua does that by itself too, but it can
+-- take a while. In small steps, so it can pause.
+local function collect_garbage()
+	for _ = 1, 2 do -- the first round may have been halfway already
+		while not collectgarbage("step", 200) do
+			pause()
+		end
+	end
+end
+
 -- 1. Git ---------------------------------------------------------------------
 
--- Runs git in the repository and returns its output, or nil if it failed.
-local function git(args, stdin)
+-- Starts git in the repository. Returns a function that waits for it to finish and
+-- returns its output, or nil if it failed.
+local function start_git(args, stdin)
 	-- Literal pathspecs: a file named "*.lua" means that file, not a pattern.
 	-- No optional locks: our refreshes shouldn't get in the way of lazygit.
 	local command = vim.list_extend({ "git", "--literal-pathspecs", "--no-optional-locks" }, args)
-	local result = vim.system(command, { cwd = state.root, stdin = stdin }):wait()
-	if result.code ~= 0 then
-		vim.notify("gitview: " .. vim.trim(result.stderr), vim.log.levels.ERROR)
+	local process = vim.system(command, { cwd = state.root, stdin = stdin })
+	return function()
+		local task = running_task
+		if task then
+			task.process = process
+			while not process:is_closing() do
+				coroutine.yield()
+			end
+			task.process = nil
+		end
+		local result = process:wait()
+		if result.code ~= 0 then
+			vim.notify("gitview: " .. vim.trim(result.stderr), vim.log.levels.ERROR)
+			return nil
+		end
+		return result.stdout
+	end
+end
+
+-- Runs git in the repository and returns its output, or nil if it failed.
+local function git(args, stdin)
+	return start_git(args, stdin)()
+end
+
+-- Starting git takes a few milliseconds, and more if Neovim uses a lot of memory. That's
+-- noticeable when you scroll through commits, so for those we keep two git processes
+-- running and send them questions: command -> { process, root, chunks }.
+local helpers = {}
+
+local function stop_helpers()
+	for _, helper in pairs(helpers) do
+		helper.process:kill("sigterm")
+	end
+	helpers = {}
+end
+
+-- Asks git something about commits, one question per line. args is a git command that
+-- reads from stdin. Returns the output, or nil if that didn't work.
+local function ask_git(args, questions)
+	local name = args[1]
+	local helper = helpers[name]
+	if not helper or helper.root ~= state.root or helper.process:is_closing() then
+		helper = { root = state.root, chunks = {} }
+		local command = vim.list_extend({ "git", "--no-optional-locks" }, args)
+		helper.process = vim.system(command, {
+			cwd = state.root,
+			stdin = true,
+			stdout = function(_, chunk)
+				table.insert(helper.chunks, chunk)
+			end,
+		})
+		if helpers[name] then
+			helpers[name].process:kill("sigterm")
+		end
+		helpers[name] = helper
+	end
+
+	-- Git doesn't tell when an answer is complete. So end with a nonsense question: both
+	-- commands repeat that, and then we know that they're done.
+	local last = "gitview_end"
+	helper.chunks = {}
+	helper.process:write(table.concat(questions, "\n") .. "\n" .. last .. "\n")
+	local output
+	vim.wait(3000, function()
+		local count = #helper.chunks
+		local tail = (helper.chunks[count - 1] or ""):sub(-30) .. (helper.chunks[count] or "")
+		if tail:sub(-30):find(last .. "[ a-z]*\n$") then
+			output = table.concat(helper.chunks)
+		end
+		return output ~= nil or helper.process:is_closing()
+	end, 1, true)
+	if not output then
+		helper.process:kill("sigterm")
+		helpers[name] = nil
+		vim.notify("gitview: no answer from git " .. name, vim.log.levels.ERROR)
 		return nil
 	end
-	return result.stdout
+	return (output:gsub(last .. "[ a-z]*\n$", ""))
 end
 
 -- Identifies a file across refreshes.
@@ -117,6 +319,49 @@ local function get_text(version)
 	return git({ "cat-file", "blob", version })
 end
 
+-- The same for files in commits: returns a table, version -> text. Returns nil if you'll
+-- have to use get_text() instead. versions can have holes.
+local function get_commit_texts(versions)
+	local questions = {}
+	for _, version in pairs(versions) do
+		-- Not for the staged version or HEAD. Those change, and git may not notice.
+		if not version:match("^%x+%^?:") or version:find("\n") then
+			return nil
+		end
+		table.insert(questions, version)
+	end
+	local output = #questions > 0 and ask_git({ "cat-file", "--batch" }, questions)
+	if not output then
+		return nil
+	end
+
+	-- Each answer is "<hash> blob <size>", a newline, the text and another newline.
+	local texts, position = {}, 1
+	for _, version in ipairs(questions) do
+		local _, header_end, size = output:find("^%x+ blob (%d+)\n", position)
+		if not size then
+			return nil
+		end
+		texts[version] = output:sub(header_end + 1, header_end + tonumber(size))
+		position = header_end + tonumber(size) + 2
+	end
+	return texts
+end
+
+-- The same for two versions at once, which is faster than one after the other. A version
+-- that's nil gives an empty text.
+local function get_two_texts(first_version, second_version)
+	local texts = get_commit_texts({ first_version, second_version })
+	if texts then
+		return texts[first_version] or "", texts[second_version] or ""
+	end
+	local get_first = first_version and start_git({ "cat-file", "blob", first_version })
+	local get_second = second_version and start_git({ "cat-file", "blob", second_version })
+	local first = not get_first and "" or get_first()
+	local second = not get_second and "" or get_second()
+	return first, second
+end
+
 -- Returns the mode ("100644") and hash of a file's staged version, or nil if
 -- it isn't in the index.
 local function get_index_entry(path)
@@ -140,55 +385,293 @@ local function write_to_index(path, text)
 	return git({ "update-index", "--add", "--cacheinfo", entry }) ~= nil
 end
 
--- Returns the local branches, most recently used first, as a list of
--- { id = "refs/heads/main", name = "main", is_current = true }.
-local function get_branches()
-	local output = git({
+-- Returns the local or remote branches, most recently used first, as a list of
+-- { id = "refs/heads/main", name = "main", is_current = true }. Remote ones have
+-- { id = "refs/remotes/origin/main", name = "origin/main" }. That's what the remote
+-- looked like at your last fetch, this doesn't connect to it.
+local function get_branches(tab)
+	local args = {
 		"branch",
 		"--list",
 		"--no-color",
 		"--sort=-committerdate",
 		"--format=%(HEAD)%(refname)", -- "*refs/heads/main"
-	})
+	}
+	if tab == "remote" then
+		table.insert(args, "--remotes")
+		-- Leaves the line empty for "origin/HEAD", that's only an alias.
+		args[5] = "--format=%(if)%(symref)%(then)%(else) %(refname)%(end)"
+	end
 	local branches = {}
-	for line in vim.gsplit(output or "", "\n", { trimempty = true }) do
+	for line in vim.gsplit(git(args) or "", "\n", { trimempty = true }) do
 		local id = line:sub(2)
-		local name = id:match("^refs/heads/(.*)")
+		local name = id:match("^refs/heads/(.*)") or id:match("^refs/remotes/(.*)")
 		if not name then
 			-- You're not on a branch, then git says "(HEAD detached at a1b2c3d)".
 			id, name = "HEAD", id
 		end
-		table.insert(branches, { id = id, name = name, is_current = line:sub(1, 1) == "*" })
+		if line ~= "" then
+			table.insert(branches, { id = id, name = name, is_current = line:sub(1, 1) == "*" })
+		end
 	end
 	return branches
 end
 
 local function get_current_branch()
-	for _, branch in ipairs(get_branches()) do
+	for _, branch in ipairs(get_branches("local")) do
 		if branch.is_current then
 			return branch
 		end
 	end
 end
 
--- Returns a branch's commits, newest first, as a list of { id = "a1b2c3d",
--- committer = "Joe", author = "Joe", date = "2026-12-27 15:57", subject = "Fix bug" }.
-local function get_commits(branch_id)
-	local output = git({
+-- Returns { id = "a1b2c3d", hash = "a1b2c3d4...", parents = {hashes}, committer = "Joe", author = "Joe",
+-- date = "2026-12-27 15:57", subject = "Fix bug" }, and any fields after those.
+local function parse_commit(line)
+	-- %Z* is everything up to the next %x00. This is a lot faster than vim.split().
+	local id, hash, parents, committer, author, date, subject, rest =
+		line:match("^(%Z*)%z(%Z*)%z(%Z*)%z(%Z*)%z(%Z*)%z(%Z*)%z(%Z*)%z?(.*)$")
+	local commit = {
+		id = id,
+		hash = hash,
+		parents = {},
+		committer = committer,
+		author = author,
+		date = date,
+		subject = subject,
+	}
+	for parent in parents:gmatch("%x+") do
+		table.insert(commit.parents, parent)
+	end
+	return commit, rest
+end
+
+local function parse_commits(output)
+	local commits = {}
+	for line in (output or ""):gmatch("[^\n]+") do
+		local commit = parse_commit(line)
+		commit.line = line
+		table.insert(commits, commit)
+		pause()
+	end
+	return commits
+end
+
+-- The filters you can set, in the order of the popup. get_args returns the options for
+-- git log. A file isn't an option but goes at the end, see get_filter_args().
+local filter_fields = {
+	{ key = "file", label = "File" },
+	{
+		key = "author",
+		label = "Author",
+		get_args = function(value)
+			return { "--author=" .. value, "--regexp-ignore-case" }
+		end,
+	},
+	{
+		key = "since",
+		label = "Since",
+		get_args = function(value)
+			-- For only a date, git would use the current time on that day.
+			local is_date = value:match("^%d+-%d+-%d+$")
+			return { "--since-as-filter=" .. value .. (is_date and " 00:00:00" or "") }
+		end,
+	},
+	{
+		key = "before",
+		label = "Until",
+		get_args = function(value)
+			local is_date = value:match("^%d+-%d+-%d+$")
+			return { "--until=" .. value .. (is_date and " 23:59:59" or "") }
+		end,
+	},
+}
+
+-- Returns two lists for git log: the options, and what goes after the "--".
+local function get_filter_args()
+	local options, paths = {}, {}
+	for _, field in ipairs(filter_fields) do
+		local value = state.filters[field.key]
+		if value and field.get_args then
+			vim.list_extend(options, field.get_args(value))
+		end
+	end
+	if state.filters.file then
+		-- Every commit that changed the file itself. Without --full-history git leaves
+		-- some out, if another branch ended up with the same file.
+		vim.list_extend(options, { "--full-history", "--no-merges" })
+		table.insert(paths, state.filters.file)
+	end
+	return options, paths
+end
+
+-- We ask for one commit more than the limit, to know if there are more. Removes that one,
+-- and returns whether it was there.
+local function remove_extra_commit(commits, limit)
+	return table.remove(commits, limit + 1) ~= nil
+end
+
+-- Returns the commits of a branch that match the filters, newest first, and whether there
+-- are more.
+local function get_commits(branch_id, limit)
+	local options, paths = get_filter_args()
+	local output = git(vim.iter({
 		"log",
-		"--max-count=" .. max_commits,
-		"--format=%h%x00%cn%x00%an%x00%cd%x00%s", -- %x00 can't be part of a name
-		"--date=format-local:%Y-%m-%d %H:%M",
+		"--max-count=" .. limit + 1,
+		commit_format .. "%s", -- %s: the first line of the message
+		commit_date_format,
 		"--no-color",
 		"--no-show-signature",
 		"--ignore-missing", -- no error if there are no commits yet
+		options,
 		branch_id,
-		"--", -- in case a file has the same name
+		"--",
+		paths,
+	}):flatten():totable())
+	local commits = parse_commits(output)
+	local has_more = remove_extra_commit(commits, limit)
+	return commits, has_more
+end
+
+-- Splits git's "HEAD -> refs/heads/main, refs/remotes/origin/main" into a list of
+-- { id = "refs/heads/main", name = "main", kind = "current" }. The kind is "current",
+-- "local", "remote" or "tag", and they're sorted in that order.
+local function parse_refs(text)
+	local refs = {}
+	if text == "" then
+		return refs -- that's almost every commit
+	end
+	for part in vim.gsplit(text, ", ", { plain = true, trimempty = true }) do
+		local current_id = part:match("^HEAD %-> (.*)")
+		local id = current_id or part:gsub("^tag: ", "")
+		local local_name = id:match("^refs/heads/(.*)")
+		local remote_name = id:match("^refs/remotes/(.*)")
+		local tag_name = id:match("^refs/tags/(.*)")
+
+		if current_id or id == "HEAD" then
+			table.insert(refs, { id = id, name = local_name or id, kind = "current" })
+		elseif local_name then
+			table.insert(refs, { id = id, name = local_name, kind = "local" })
+		elseif remote_name and not vim.endswith(id, "/HEAD") then -- "origin/HEAD" is an alias
+			table.insert(refs, { id = id, name = remote_name, kind = "remote" })
+		elseif tag_name then
+			table.insert(refs, { id = id, name = tag_name, kind = "tag" })
+		end
+	end
+	local order = { current = 1, ["local"] = 2, remote = 3, tag = 4 }
+	table.sort(refs, function(a, b)
+		if a.kind ~= b.kind then
+			return order[a.kind] < order[b.kind]
+		end
+		return a.name < b.name
+	end)
+	return refs
+end
+
+-- Merge messages often have the name of the branch, also if it's deleted since. Returns
+-- that name or nil.
+local function get_merged_name(subject)
+	return subject:match("^[Mm]erge pull request #%d+ from [^/%s]+/(%S+)")
+		or subject:match("^[Mm]erged? remote%-tracking branch '[^/']+/([^']+)'")
+		or subject:match("^[Mm]erged? [^'\"`]*['\"`]([^'\"`]+)['\"`]")
+end
+
+-- Adds the names of merged branches to the refs of their last commit, with the kind
+-- "merged". Only if there's no real branch at that commit anymore.
+local function add_merged_names(commits)
+	local by_hash = {}
+	for _, commit in ipairs(commits) do
+		by_hash[commit.hash] = commit
+	end
+	for _, merge in ipairs(commits) do
+		pause()
+		local name = #merge.parents == 2 and get_merged_name(merge.subject)
+		local commit = by_hash[merge.parents[2]]
+		if name and commit and not vim.list_contains(main_branches, name) then
+			local has_branch = vim.iter(commit.refs):any(function(ref)
+				return ref.kind ~= "tag"
+			end)
+			if not has_branch then
+				table.insert(commit.refs, { name = name, kind = "merged" })
+			end
+		end
+	end
+end
+
+-- Returns the commits of all branches, newest first. They have an extra field: refs, the
+-- branches and tags that are at that commit. A commit comes after all of its children.
+-- Also returns whether there are more.
+local function get_all_commits(limit)
+	local output = git({
+		"log",
+		"--topo-order", -- never shows a parent before its children
+		"--max-count=" .. limit + 1,
+		commit_format .. "%s%x00%D",
+		commit_date_format,
+		"--decorate=full",
+		"--no-color",
+		"--no-show-signature",
+		"--ignore-missing", -- no error if there are no commits yet
+		"--branches",
+		"--remotes",
+		"HEAD",
+		"--",
 	})
 	local commits = {}
-	for line in vim.gsplit(output or "", "\n", { trimempty = true }) do
-		local id, committer, author, date, subject = unpack(vim.split(line, "\0"))
-		table.insert(commits, { id = id, committer = committer, author = author, date = date, subject = subject })
+	for line in (output or ""):gmatch("[^\n]+") do
+		local commit, refs = parse_commit(line)
+		commit.refs = parse_refs(refs)
+		commit.line = line
+		table.insert(commits, commit)
+		pause()
+	end
+	local has_more = remove_extra_commit(commits, limit)
+	add_merged_names(commits)
+	return commits, has_more
+end
+
+-- Returns the hashes of all commits that match the filters, on any branch, as a set.
+local function get_matching_hashes()
+	local options, paths = get_filter_args()
+	local output = git(vim.iter({
+		"log",
+		"--format=%H",
+		"--no-color",
+		"--no-show-signature",
+		"--ignore-missing",
+		options,
+		"--branches",
+		"--remotes",
+		"HEAD",
+		"--",
+		paths,
+	}):flatten():totable())
+	local hashes = {}
+	for hash in (output or ""):gmatch("[^\n]+") do
+		hashes[hash] = true
+		pause()
+	end
+	return hashes
+end
+
+-- Returns your stashes, newest first. They're commits with two extra fields:
+-- is_stash = true and name = "stash@{0}".
+local function get_stashes()
+	-- %gs: the stash's message.
+	local commits = parse_commits(git({ "stash", "list", commit_format .. "%gs", commit_date_format, "--no-color" }))
+	for i, commit in ipairs(commits) do
+		commit.is_stash = true
+		commit.name = ("stash@{%d}"):format(i - 1)
+		-- "On main: message" if you gave it one, otherwise git uses the commit you
+		-- were on: "WIP on main: a1b2c3d Fix bug".
+		local branch, message = commit.subject:match("^On ([^:]+): (.*)$")
+		if not branch then
+			branch, message = commit.subject:match("^WIP on ([^:]+): %x+ (.*)$")
+			message = message and ("WIP (%s)"):format(message)
+		end
+		if branch then
+			commit.subject = branch .. ": " .. message
+		end
 	end
 	return commits
 end
@@ -196,17 +679,19 @@ end
 -- Returns the files a commit changed, as a list of
 -- { id = ..., status = "M", path = "lua/foo.lua", commit_id = "a1b2c3d" }.
 -- Renamed and copied files also have an old_path.
-local function get_commit_files(commit_id)
-	local output = git({
-		"show",
-		"--format=", -- only the files, not the commit message
+-- commit_hash has to be the full hash.
+local function get_commit_files(commit_id, commit_hash)
+	local output = ask_git({
+		"diff-tree",
+		"--stdin",
+		"-r", -- also in subdirectories
+		"--root", -- the very first commit too
+		"--no-commit-id",
 		"--name-status",
 		"-z",
 		"--diff-merges=first-parent", -- merges: what they brought into this branch
 		"--find-renames",
-		"--no-show-signature",
-		commit_id,
-	})
+	}, { commit_hash })
 	local fields = vim.split(output or "", "\0", { trimempty = true })
 
 	local files = {}
@@ -226,14 +711,38 @@ local function get_commit_files(commit_id)
 	return files
 end
 
+-- Returns the files in a stash, like get_commit_files().
+local function get_stash_files(stash)
+	-- Its first parent is the commit you were on, so this gives all your changes.
+	local files = get_commit_files(stash.id, stash.hash)
+	-- With "git stash -u", the untracked files are in a third parent of their own.
+	if stash.parents[3] then
+		for _, file in ipairs(get_commit_files(stash.parents[3], stash.parents[3])) do
+			file.status = "?"
+			table.insert(files, file)
+		end
+	end
+	for _, file in ipairs(files) do
+		file.is_stashed = true
+	end
+	return files
+end
+
 -- Splits text into buffer lines. Also returns its 'fileformat'.
 local function split_text(text)
 	local is_dos = text:find("\r\n") and not text:find("^\n") and not text:find("[^\r]\n")
 	if is_dos then
 		text = text:gsub("\r\n", "\n")
 	end
-	-- Drop the final newline, otherwise we'd get an extra empty line.
-	return vim.split(text:gsub("\n$", ""), "\n"), is_dos and "dos" or "unix"
+	-- The last line may or may not end with a newline.
+	if text:sub(-1) ~= "\n" then
+		text = text .. "\n"
+	end
+	local lines = {}
+	for line in text:gmatch("([^\n]*)\n") do
+		table.insert(lines, line)
+	end
+	return lines, is_dos and "dos" or "unix"
 end
 
 -- The opposite of split_text().
@@ -318,20 +827,46 @@ end
 
 -- Puts an empty buffer in a window and returns it. This wipes our old one,
 -- which frees its name.
+-- Runs a function without autocommands. Other plugins shouldn't do anything for a diff
+-- that's only a preview: with several of them, that takes longer than the diff itself.
+local function without_autocommands(action)
+	local old = vim.o.eventignore
+	vim.o.eventignore = "all"
+	local ok, result = pcall(action)
+	vim.o.eventignore = old
+	if not ok then
+		error(result, 0)
+	end
+	return result
+end
+
+-- Sets how the next buffer in a window gets its folds. With "expr" or "syntax" Neovim
+-- would work them out for the whole file, only for diff mode to replace them. "global"
+-- leaves the folds of the buffer that's there now alone.
+local function set_next_foldmethod(win, foldmethod)
+	vim.api.nvim_set_option_value("foldmethod", foldmethod, { win = win, scope = "global" })
+end
+
 local function clear_window(win)
+	set_next_foldmethod(win, "manual")
 	local blank = vim.api.nvim_create_buf(false, true)
 	vim.bo[blank].bufhidden = "wipe"
 	vim.api.nvim_win_set_buf(win, blank)
 	return blank
 end
 
+local update_panes -- defined in "Modes"
+
 local function clear_diff()
-	ensure_diff_windows(false)
-	vim.cmd("diffoff!")
-	state.left.buf = clear_window(state.left.win)
-	state.right.buf = clear_window(state.right.win)
+	without_autocommands(function()
+		ensure_diff_windows(false)
+		vim.cmd("diffoff!")
+		state.left.buf = clear_window(state.left.win)
+		state.right.buf = clear_window(state.right.win)
+	end)
 	state.left.side, state.right.side, state.merged.side = nil, nil, nil
 	state.shown_file = nil
+	update_panes()
 end
 
 -- Loads the real file and returns its buffer.
@@ -349,21 +884,34 @@ end
 
 local make_index_buffer -- defined in "Staging parts of a file"
 
--- Shows a title in the winbar, the line above a window's text.
-local function set_winbar(win, title)
+-- Shows a title in the winbar, the line above a window's text. suffix is optional,
+-- it can have highlights like "%#Title#", and "%=" to put the rest on the right.
+local function set_winbar(win, title, suffix)
 	local winbar = "%#GitviewTitle#" .. title:gsub("%%", "%%%%")
+	if suffix then
+		winbar = winbar .. suffix
+	end
 	if vim.wo[win].winbar ~= winbar then
 		vim.wo[win][0].winbar = winbar
 	end
 end
 
+-- The label on the right of the title of the window you're in.
+local function get_mode_label()
+	return state.is_text_mode and "%=%#GitviewTextMode# TEXT " or "%=%#GitviewNavMode# NAV "
+end
+
+local function get_side_title(side)
+	return ("%s (%s)"):format(vim.fs.basename(side.path), side.label)
+end
+
 -- Shows a side in a window and returns its buffer.
 local function show_side(win, side)
-	local title = ("%s (%s)"):format(vim.fs.basename(side.path), side.label)
 	if side.working_file then
 		local buf = load_working_file(side.working_file)
+		set_next_foldmethod(win, state.foldmethod) -- your own file, so your own setting
 		vim.api.nvim_win_set_buf(win, buf)
-		set_winbar(win, title)
+		set_winbar(win, get_side_title(side))
 		return buf
 	end
 
@@ -380,19 +928,32 @@ local function show_side(win, side)
 	else
 		vim.bo[buf].modifiable = false
 	end
+	set_next_foldmethod(win, "manual")
 	vim.api.nvim_win_set_buf(win, buf)
-	set_winbar(win, title)
+	set_winbar(win, get_side_title(side))
 	-- The label goes last so it's still visible when only the filename is shown.
 	vim.api.nvim_buf_set_name(buf, ("gitview://%s (%s)"):format(side.path, side.label))
-	-- Highlight it as if it were the file at path.
-	vim.bo[buf].filetype = vim.filetype.match({ filename = side.path, buf = buf }) or ""
+	vim.defer_fn(function()
+		if not vim.api.nvim_buf_is_valid(buf) then
+			return -- you've moved on
+		end
+		-- Highlight it as if it were the file at path.
+		local filetype = vim.filetype.match({ filename = side.path, buf = buf }) or ""
+		if filetype == "help" then
+			-- For help files Neovim also looks for code examples you can run. In a long
+			-- one that takes 0.1 s, and we only need the colours.
+			vim.treesitter.start(buf, "vimdoc")
+		else
+			vim.bo[buf].filetype = filetype
+		end
+	end, highlight_delay_ms)
 	return buf
 end
 
 -- Shows sides next to each other: { left = ..., right = ..., merged = ... },
 -- merged is optional. A side that's already shown is left alone, so a refresh
 -- doesn't disturb the file you're editing.
-local function show_sides(sides, is_diff)
+local function replace_sides(sides, is_diff)
 	local intact = is_diff_intact()
 	local changed = {}
 	for _, name in ipairs({ "left", "right", "merged" }) do
@@ -447,6 +1008,18 @@ local function show_sides(sides, is_diff)
 	end
 end
 
+local function show_sides(sides, is_diff)
+	-- Your own files do need their autocommands, that's how they get their filetype.
+	for _, side in pairs(sides) do
+		if side.working_file then
+			load_working_file(side.working_file)
+		end
+	end
+	without_autocommands(function()
+		replace_sides(sides, is_diff)
+	end)
+end
+
 -- For files we can't diff: shows the reason instead.
 local function show_message(file, message)
 	local left = { path = file.path, label = "empty", text = "" }
@@ -488,9 +1061,11 @@ end
 -- Compares two versions that are both stored in git.
 local function open_stored_diff(file, old_version, old_label, new_version, new_label)
 	local old_path = file.old_path or file.path
-	-- An added file has no old version, a deleted one has no new version.
-	local old_text = file.status == "A" and "" or get_text(old_version .. ":" .. old_path)
-	local new_text = file.status == "D" and "" or get_text(new_version .. ":" .. file.path)
+	-- A new file has no old version, a deleted one has no new version.
+	local old_text, new_text = get_two_texts(
+		not file.status:match("[A?]") and old_version .. ":" .. old_path or nil,
+		file.status ~= "D" and new_version .. ":" .. file.path or nil
+	)
 	if not old_text or not new_text then
 		show_message(file, "Git couldn't read this file")
 		return
@@ -511,7 +1086,8 @@ local function show_file(file)
 	end
 	if file.commit_id then
 		local id = file.commit_id
-		open_stored_diff(file, id .. "^", "before " .. id, id, id)
+		local label = file.is_stashed and "stash" or id
+		open_stored_diff(file, id .. "^", "before " .. label, id, label)
 	elseif file.conflicted then
 		open_conflict(file)
 	elseif file.staged then
@@ -519,18 +1095,21 @@ local function show_file(file)
 	else
 		open_unstaged_diff(file)
 	end
+	update_panes()
 end
 
 -- 3. Lists -------------------------------------------------------------------
 
--- Fills a list with sections, each { title = "Staged", rows = {...} }. A row is
--- { text = "M a.lua", item = file }. It can also have notes, lines of text above
--- the rows that can't be selected. We add to each section:
+-- Works out what goes in a list, for fill_list(). The list has sections, each
+-- { title = "Staged", rows = {...} }. A row is { text = "M a.lua", item = file }, without
+-- an item it can't be selected. A row can have highlights: "0,3,Title;4,9,Comment;" means
+-- columns 0 to 2 and 4 to 8. With many commits, text takes a lot less memory than tables,
+-- see compact(). A section can also have notes, lines of text above the rows that can't be selected. We add to each section:
 --   first_line   where it starts, that's its title except for the first section
 --   total        how many items it has, "100+" if there may be more
 -- The first title isn't in the buffer: update_titles() shows it above the window.
-local function set_list(list, sections)
-	local lines, items, title_lines, note_lines = {}, {}, {}, {}
+local function build_lines(sections)
+	local lines, items, title_lines, note_lines, highlights = {}, {}, {}, {}, {}
 	for i, section in ipairs(sections) do
 		if i > 1 then
 			table.insert(lines, "")
@@ -547,25 +1126,140 @@ local function set_list(list, sections)
 		for _, row in ipairs(section.rows) do
 			table.insert(lines, "  " .. row.text)
 			items[#lines] = row.item
-			if row.item ~= uncommitted then
+			if row.item and not row.item.is_uncounted then
 				count = count + 1
 				row.item.position = count
 			end
+			highlights[#lines] = row.highlights
+			pause()
 		end
 		section.total = count .. (section.is_partial and "+" or "")
 	end
-	list.items, list.sections = items, sections
+	return {
+		lines = lines,
+		items = items,
+		sections = sections,
+		highlights = highlights,
+		title_lines = title_lines,
+		note_lines = note_lines,
+	}
+end
 
+-- Puts what build_lines() returned in the buffer of a list.
+local function fill_list(list, content)
+	list.items, list.sections, list.highlights = content.items, content.sections, content.highlights
 	vim.bo[list.buf].modifiable = true
 	vim.api.nvim_buf_clear_namespace(list.buf, namespace, 0, -1)
-	vim.api.nvim_buf_set_lines(list.buf, 0, -1, false, lines)
+	vim.api.nvim_buf_set_lines(list.buf, 0, -1, false, content.lines)
 	vim.bo[list.buf].modifiable = false
-	for _, line in ipairs(title_lines) do
+	for _, line in ipairs(content.title_lines) do
 		vim.api.nvim_buf_set_extmark(list.buf, namespace, line - 1, 0, { line_hl_group = "Title" })
 	end
-	for _, line in ipairs(note_lines) do
+	for _, line in ipairs(content.note_lines) do
 		vim.api.nvim_buf_set_extmark(list.buf, namespace, line - 1, 0, { line_hl_group = "Comment" })
 	end
+end
+
+local function set_list(list, sections)
+	fill_list(list, build_lines(sections))
+end
+
+-- Returns the selected file or commit and its line number.
+local function get_selected(list)
+	local line = vim.api.nvim_win_get_cursor(list.win)[1]
+	return list.items[line], line
+end
+
+-- Colours one line of a list. Neovim calls this for each line it's about to draw. Doing
+-- it for all lines in set_list() would take longer than everything else together.
+local function draw_highlights(list, line)
+	for first_col, last_col, group in (list.highlights[line] or ""):gmatch("(%d+),(%d+),(%w+);") do
+		-- + 2 for the indent
+		vim.api.nvim_buf_set_extmark(list.buf, namespace, line - 1, first_col + 2, {
+			end_col = last_col + 2,
+			hl_group = group,
+			ephemeral = true, -- only for this time
+		})
+	end
+end
+
+-- Returns what find_branches() needs to know about the graph. Commits are numbers here,
+-- their position in the list, because tables would take a lot of memory:
+--   positions  hash -> position
+--   refs       position -> refs of that commit, only if it has any
+--   children   position -> { positions of commits that have it as their first parent }
+--   merges     position -> position of the first merge that has it as another parent
+local function get_graph_info(commits)
+	local info = { positions = {}, refs = {}, children = {}, merges = {} }
+	for i, commit in ipairs(commits) do
+		info.positions[commit.hash] = i
+		info.refs[i] = commit.refs[1] and commit.refs or nil
+		pause()
+	end
+	for i, commit in ipairs(commits) do
+		for j, hash in ipairs(commit.parents) do
+			local parent = info.positions[hash]
+			if parent and j > 1 then
+				info.merges[parent] = info.merges[parent] or i
+			elseif parent then
+				info.children[parent] = info.children[parent] or {}
+				table.insert(info.children[parent], i)
+			end
+		end
+		pause()
+	end
+	return info
+end
+
+-- "main" for both "main" and "origin/main".
+local function get_short_name(ref)
+	return ref.kind == "remote" and ref.name:match("^[^/]+/(.*)") or ref.name
+end
+
+-- Finds out which branch a commit in the graph is on. git doesn't remember that, so we
+-- follow the line up from the commit, to the branches at the end of it. Returns
+--   1. the names of the branches, for example { "main", "origin/main" }
+--   2. the position of the closest merge that brought it into another branch, or nil
+local function find_branches(commit, info)
+	local refs, merge = {}, nil
+	-- All commits on the lines up, closest first. There can be several lines, because
+	-- other branches may have started here or further up.
+	local position = info.positions[commit.hash]
+	local queue, is_queued = { position }, { [position or 0] = true }
+	local i = 1
+	while queue[i] do
+		for _, ref in ipairs(info.refs[queue[i]] or {}) do
+			if ref.kind ~= "tag" and ref.id ~= "HEAD" then
+				table.insert(refs, ref)
+			end
+		end
+		merge = merge or info.merges[queue[i]]
+		for _, child in ipairs(info.children[queue[i]] or {}) do
+			if not is_queued[child] then
+				is_queued[child] = true
+				table.insert(queue, child)
+			end
+		end
+		i = i + 1
+	end
+
+	-- The main branch if it's one of them, otherwise the closest one.
+	local short_name = refs[1] and get_short_name(refs[1])
+	for _, ref in ipairs(refs) do
+		if vim.list_contains(main_branches, get_short_name(ref)) then
+			short_name, merge = get_short_name(ref), nil
+			break
+		end
+	end
+	local names = {}
+	for _, ref in ipairs(refs) do
+		if get_short_name(ref) == short_name then
+			-- The local one first.
+			local name = ref.kind == "merged" and ref.name .. " (merged)" or ref.name
+			table.insert(names, (ref.kind == "remote" or ref.kind == "merged") and #names + 1 or 1, name)
+		end
+	end
+	return names, merge
 end
 
 function state.files.render()
@@ -580,12 +1274,34 @@ function state.files.render()
 	end
 
 	local commit = state.commit
+	if commit == no_commit then
+		set_list(state.files, { get_section("Files", {}) })
+		return
+	end
+	if commit.is_stash then
+		local section = get_section("Files in " .. commit.name, get_stash_files(commit))
+		section.notes = { commit.subject, commit.date }
+		set_list(state.files, { section })
+		return
+	end
 	if commit ~= uncommitted then
-		local section = get_section("Files in " .. commit.id, get_commit_files(commit.id))
+		local section = get_section("Files in " .. commit.id, get_commit_files(commit.id, commit.hash))
 		section.notes = { commit.committer, commit.date }
 		if commit.author ~= commit.committer then
 			table.insert(section.notes, 1, "Author: " .. commit.author)
 			section.notes[2] = "Committer: " .. commit.committer
+		end
+		-- Only in the graph, otherwise you've selected the branch.
+		local content = state.commits.content
+		if content and content.graph_info then
+			local names, merge_position = find_branches(commit, content.graph_info)
+			if merge_position then
+				local merge = content.get_commit(merge_position)
+				table.insert(section.notes, 1, ("Merged in %s: %s"):format(merge.id, merge.subject))
+			end
+			if #names > 0 then
+				table.insert(section.notes, 1, "Branch: " .. table.concat(names, ", "))
+			end
 		end
 		set_list(state.files, { section })
 		return
@@ -598,25 +1314,455 @@ function state.files.render()
 	set_list(state.files, sections)
 end
 
-function state.commits.render()
-	local branch = state.branch
+local ref_groups = {
+	current = "GitviewCurrentRef",
+	["local"] = "GitviewLocalRef",
+	remote = "GitviewRemoteRef",
+	tag = "GitviewTagRef",
+	merged = "GitviewMergedRef",
+}
+
+-- The sides of a cell that a line leaves from, added together.
+local UP, DOWN, LEFT, RIGHT = 1, 2, 4, 8
+local line_symbols = {
+	[0] = " ",
+	[UP + DOWN] = "│",
+	[LEFT + RIGHT] = "─",
+	[DOWN + RIGHT] = "╭",
+	[DOWN + LEFT] = "╮",
+	[UP + RIGHT] = "╰",
+	[UP + LEFT] = "╯",
+	[UP + DOWN + RIGHT] = "├",
+	[UP + DOWN + LEFT] = "┤",
+	[DOWN + LEFT + RIGHT] = "┬",
+	[UP + LEFT + RIGHT] = "┴",
+	[UP + DOWN + LEFT + RIGHT] = "┼",
+}
+
+-- Returns the hashes of the commits on the line of the main branch, as a set. If there
+-- are several, like main and origin/main, it's the line of the one that comes first.
+local function get_main_line(commits)
+	local main_line, next_hash = {}, nil
+	for _, commit in ipairs(commits) do
+		local is_main = false
+		for _, ref in ipairs(commit.refs) do
+			is_main = is_main or ref.kind ~= "merged" and vim.list_contains(main_branches, get_short_name(ref))
+		end
+		if commit.hash == next_hash or (not next_hash and is_main) then
+			main_line[commit.hash] = true
+			next_hash = commit.parents[1] or "none" -- "none": this was the very first commit
+		end
+	end
+	return main_line
+end
+
+-- Works out the graph. Returns a list of cells for each commit. A cell has:
+--   sides      see above
+--   colour     1 for the main branch, 2 to 5 for the others
+--   is_commit  true where the commit itself is
+--
+-- The graph has lanes: vertical lines, each on its way down to a commit. A lane is
+-- { hash = the commit it leads to, colour = 2 }, or false if it's free. Right after a
+-- merge started it, it also has is_new = true. Going down the commits, each one
+--   1. ends the lanes that lead to it: those come from its children. It's drawn in the
+--      first of them, or in a free lane if it has no children.
+--   2. continues its own lane to its first parent.
+--   3. starts a lane for each other parent, or joins one that already leads there.
+-- The first lane is only for the main branch, so that's always a straight line.
+local function build_graph(commits)
+	local main_line = get_main_line(commits)
+	local first_lane = next(main_line) and 2 or 1 -- for other branches
+	local lanes = first_lane == 2 and { false } or {}
+
+	local last_colour = 1
+	local function get_new_colour()
+		last_colour = last_colour < 5 and last_colour + 1 or 2
+		return last_colour
+	end
+
+	local function find_lane(hash)
+		for i, lane in ipairs(lanes) do
+			if lane and lane.hash == hash then
+				return i
+			end
+		end
+	end
+
+	-- Doesn't use a lane that ended at this very commit: it would look as if that
+	-- branch just went on.
+	local function find_free_lane(ended)
+		for i = first_lane, #lanes do
+			if not lanes[i] and not ended[i] then
+				return i
+			end
+		end
+		return #lanes + 1
+	end
+
 	local rows = {}
-	if not branch or branch.is_current then
+	for _, commit in ipairs(commits) do
+		pause()
+		local lanes_above = vim.list_slice(lanes)
+		local is_main = main_line[commit.hash]
+		local connected = {} -- the lanes with a horizontal line to this commit
+
+		-- 1.
+		local commit_lane = is_main and 1 or find_lane(commit.hash) or find_free_lane({})
+		local ended = {}
+		for i, lane in ipairs(lanes) do
+			if i ~= commit_lane and lane and lane.hash == commit.hash then
+				lanes[i] = false
+				ended[i] = true
+				table.insert(connected, i)
+			end
+		end
+
+		-- 2. A branch label starts a new colour, also halfway down a line: from there
+		-- on it's a different branch.
+		local above = lanes_above[commit_lane]
+		local has_branch = false
+		for _, ref in ipairs(commit.refs) do
+			has_branch = has_branch or ref.kind ~= "tag" and ref.id ~= "HEAD"
+		end
+		local keeps_colour = above and (above.is_new or not has_branch)
+		local colour = is_main and 1 or keeps_colour and above.colour or get_new_colour()
+		lanes[commit_lane] = commit.parents[1] and { hash = commit.parents[1], colour = colour } or false
+
+		-- 3.
+		for i = 2, #commit.parents do
+			local lane = find_lane(commit.parents[i])
+			if not lane then
+				lane = find_free_lane(ended)
+				lanes[lane] = { hash = commit.parents[i], colour = get_new_colour(), is_new = true }
+			end
+			table.insert(connected, lane)
+		end
+
+		-- Lane i is in column 2 * i - 1, the columns in between are only for
+		-- horizontal lines.
+		local cells = {}
+		for column = 1, 2 * math.max(#lanes_above, #lanes) - 1 do
+			cells[column] = { sides = 0 }
+		end
+		for i = 1, math.max(#lanes_above, #lanes) do
+			local lane = lanes[i] or lanes_above[i]
+			local cell = cells[2 * i - 1]
+			cell.sides = (lanes_above[i] and UP or 0) + (lanes[i] and DOWN or 0)
+			cell.colour = lane and lane.colour
+		end
+		local commit_column = 2 * commit_lane - 1
+		cells[commit_column].is_commit = true
+		cells[commit_column].colour = colour
+		for _, lane in ipairs(connected) do
+			local column = 2 * lane - 1
+			local first, last = math.min(column, commit_column), math.max(column, commit_column)
+			for i = first, last do
+				local cell = cells[i]
+				cell.colour = cell.colour or cells[column].colour
+				cell.sides = bit.bor(cell.sides, i > first and LEFT or 0, i < last and RIGHT or 0)
+			end
+		end
+		table.insert(rows, cells)
+
+		while #lanes >= first_lane and not lanes[#lanes] do
+			table.remove(lanes)
+		end
+	end
+	return rows
+end
+
+-- Returns the rows of the "graph" tab: "│ ● a1b2c3d [main] [origin/main] Fix bug".
+-- matching is nil or a set of hashes: other commits are greyed out then, and can't be
+-- selected.
+local function get_graph_rows(commits, matching)
+	local graph = build_graph(commits)
+	-- Align the commits, unless the graph is very wide.
+	local graph_width = 0
+	for _, cells in ipairs(graph) do
+		graph_width = math.max(graph_width, math.min(#cells, 12))
+	end
+
+	local rows = {}
+	for i, commit in ipairs(commits) do
+		pause()
+		local is_dimmed = matching and not matching[commit.hash]
+		local row = { text = "", item = not is_dimmed and commit or nil }
+		local highlights = {}
+		local function add_highlight(text, group)
+			table.insert(highlights, ("%d,%d,%s;"):format(#row.text, #row.text + #text, group))
+		end
+		local function add(text, group)
+			group = is_dimmed and "GitviewDimmed" or group
+			if group then
+				add_highlight(text, group)
+			end
+			row.text = row.text .. text
+		end
+
+		for _, cell in ipairs(graph[i]) do
+			local symbol = line_symbols[cell.sides]
+			if cell.is_commit then
+				symbol = #commit.parents > 1 and merge_symbol or commit_symbol
+			end
+			local group = "GitviewGraph" .. (cell.colour or 1)
+			if is_dimmed and not cell.is_commit then
+				-- Lines keep their colour, they may lead to a commit that does match.
+				add_highlight(symbol, group)
+				row.text = row.text .. symbol
+			else
+				add(symbol, group)
+			end
+		end
+		add((" "):rep(graph_width - #graph[i]) .. " " .. commit.id .. " ")
+		for _, ref in ipairs(commit.refs) do
+			local format = ({ current = "[*%s]", merged = "(%s)" })[ref.kind] or "[%s]"
+			add(format:format(ref.name), ref_groups[ref.kind])
+			add(" ")
+		end
+		add(commit.subject)
+		row.highlights = table.concat(highlights)
+		table.insert(rows, row)
+	end
+	return rows
+end
+
+-- Whether the graph is shown. Stashes have no graph, they're always a plain list.
+local function is_graph_shown()
+	return state.commits.tab == "graph" and state.branch ~= stashes
+end
+
+-- Whether to show "Uncommitted changes" in the list of commits.
+local function has_uncommitted_row(is_graph)
+	local filters = state.filters
+	if not is_graph and state.branch and not state.branch.is_current then
+		return false
+	end
+	if filters.author or filters.since or filters.before then
+		return false -- those are about commits
+	end
+	if filters.file then
+		return git({ "status", "--porcelain", "--untracked-files=all", "--", filters.file }) ~= ""
+	end
+	return true
+end
+
+-- Describes where HEAD and all branches and tags are. As long as this is the same, git
+-- log gives the same commits.
+local function get_refs_state()
+	local refs = git({ "for-each-ref", "--format=%(HEAD)%(objectname) %(refname)" })
+	-- Only needed if you're not on a branch, otherwise the "*" above is enough.
+	local head = git({ "log", "--max-count=1", "--format=%H", "--no-show-signature", "--ignore-missing", "HEAD", "--" })
+	return (refs or "") .. (head or "")
+end
+
+-- Replaces the tables of all commits by the lines of text we got from git, and makes a
+-- table again when a commit is needed. Tables for 40,000 commits take over 100 MB, and
+-- the more memory Neovim uses, the longer it takes to start another program, like git.
+local function compact(content, commits)
+	local git_lines, list_positions, first_line = {}, {}, nil
+	for line, item in pairs(content.items) do
+		if item.line then
+			list_positions[line] = item.position -- not for greyed out commits
+			content.items[line] = nil
+		end
+	end
+	for i, commit in ipairs(commits) do
+		git_lines[i] = commit.line
+		pause()
+	end
+	first_line = #content.lines - #commits + (content.has_more and 0 or 1)
+
+	local refs = content.graph_info and content.graph_info.refs
+	function content.get_commit(position)
+		local commit = parse_commit(git_lines[position])
+		commit.refs = refs and (refs[position] or {})
+		return commit
+	end
+	setmetatable(content.items, {
+		__index = function(_, line)
+			if list_positions[line] then
+				local commit = content.get_commit(line - first_line + 1)
+				commit.position = list_positions[line]
+				return commit
+			end
+		end,
+	})
+	-- Returns the line of a commit in the list, or nil.
+	function content.find_commit(id)
+		local start = id .. "\0"
+		for i, git_line in ipairs(git_lines) do
+			if git_line:sub(1, #start) == start then
+				local line = first_line + i - 1
+				return list_positions[line] and line
+			end
+		end
+	end
+	content.sections[1].rows = nil
+end
+
+-- Loads the commits up to a limit. Returns what fill_list() needs, and also
+--   get_commit  position -> commit, see compact()
+--   graph_info  see get_graph_info(), only for the graph
+--   ref_lines   where the branches are, for select_branch_tip()
+--   has_more
+-- branch_id is nil for the graph.
+-- get_matching returns the same as get_matching_hashes(), or nil if there are no filters.
+local function load_commits(limit, branch_id, has_uncommitted, get_matching)
+	local is_graph = not branch_id
+	local commits, has_more, graph_info
+	local rows, ref_lines = {}, {}
+	if has_uncommitted then
 		table.insert(rows, { text = "Uncommitted changes", item = uncommitted })
 	end
-	local commits = get_commits(branch and branch.id or "HEAD")
-	for _, commit in ipairs(commits) do
-		table.insert(rows, { text = commit.id .. " " .. commit.subject, item = commit })
+	local notes = {}
+	for _, field in ipairs(filter_fields) do
+		if state.filters[field.key] then
+			table.insert(notes, ("%s: %s"):format(field.label, state.filters[field.key]))
+		end
 	end
-	set_list(state.commits, { { title = "Commits", rows = rows, is_partial = #commits == max_commits } })
+
+	if is_graph then
+		commits, has_more = get_all_commits(limit)
+		vim.list_extend(rows, get_graph_rows(commits, get_matching()))
+		graph_info = get_graph_info(commits)
+		-- Also those that are greyed out.
+		local first_line = #notes + (has_uncommitted and 1 or 0)
+		for i, commit in ipairs(commits) do
+			for _, ref in ipairs(commit.refs) do
+				if ref.id then
+					ref_lines[ref.id] = first_line + i
+				end
+			end
+		end
+	else
+		commits, has_more = get_commits(branch_id, limit)
+		for _, commit in ipairs(commits) do
+			table.insert(rows, { text = commit.id .. " " .. commit.subject, item = commit })
+			pause()
+		end
+	end
+	if has_more then
+		local is_all = limit == state.commit_limit -- otherwise the rest comes by itself
+		table.insert(rows, is_all and { text = "▼ Load more", item = load_more } or { text = "Loading…" })
+	end
+	local content = build_lines({ { title = "Commits", notes = notes, rows = rows, is_partial = has_more } })
+	content.graph_info, content.ref_lines, content.has_more = graph_info, ref_lines, has_more
+	compact(content, commits)
+	return content
+end
+
+local function set_commits(content)
+	local list = state.commits
+	fill_list(list, content)
+	list.content, list.ref_lines = content, content.ref_lines
+end
+
+local finish_loading -- see "Loads more commits"
+
+function state.commits.render()
+	local list, branch = state.commits, state.branch
+	list.when_loaded = nil
+	list.hides_tabs = branch == stashes
+	if branch == stashes then
+		list.shown, list.content = nil, nil
+		local rows = {}
+		for _, stash in ipairs(get_stashes()) do
+			table.insert(rows, { text = stash.subject, item = stash })
+		end
+		set_list(list, { { title = "Stashes", rows = rows } })
+		return
+	end
+
+	-- This runs on every save, and with many commits it takes a while. So don't do
+	-- anything if the list already has what we'd load, or is loading it.
+	local is_graph = is_graph_shown()
+	local branch_id = not is_graph and (branch and branch.id or "HEAD") or nil
+	local has_uncommitted = has_uncommitted_row(is_graph)
+	local limit = state.commit_limit
+	local description = {
+		root = state.root,
+		branch_id = branch_id,
+		filters = vim.deepcopy(state.filters),
+		limit = limit,
+		refs = get_refs_state(),
+		has_uncommitted = has_uncommitted,
+	}
+	local shown = list.shown
+	if shown and vim.deep_equal(description, shown.description) then
+		return
+	end
+
+	-- Stop loading what nobody will look at anymore. The other tab can go on.
+	for tab, load in pairs(list.loads) do
+		local is_outdated = load.description.refs ~= description.refs
+			or load.description.root ~= description.root
+			or load.description.limit ~= limit
+			or not vim.deep_equal(load.description.filters, description.filters)
+		if is_outdated or (tab == list.tab and load.description.branch_id ~= branch_id) then
+			cancel_task(load.task)
+			list.loads[tab] = nil
+		end
+	end
+
+	local load = list.loads[list.tab]
+	if load and load.content and vim.deep_equal(description, load.description) then
+		list.shown = load
+		set_commits(load.content)
+		return
+	end
+	cancel_task(load and load.task)
+	load = { description = description }
+	list.loads[list.tab], list.shown = load, load
+
+	local matching
+	local function get_matching()
+		if next(state.filters) and not matching then
+			matching = get_matching_hashes()
+		end
+		return matching
+	end
+
+	-- If you're further down than the first batch, the old list stays until the new one
+	-- is ready. Otherwise you'd lose your place.
+	local is_same_view = shown
+		and shown.description.root == description.root
+		and shown.description.branch_id == branch_id
+		and vim.deep_equal(shown.description.filters, description.filters)
+	local _, line = get_selected(list)
+	if limit <= first_batch or not is_same_view or line <= first_batch then
+		load.content = load_commits(math.min(limit, first_batch), branch_id, has_uncommitted, get_matching)
+		set_commits(load.content)
+		if limit <= first_batch or not load.content.has_more then
+			return
+		end
+	end
+	load.task = start_task(function()
+		load.content = load_commits(limit, branch_id, has_uncommitted, get_matching)
+		load.task = nil
+		if list.shown == load then
+			finish_loading(load.content)
+		end
+		collect_garbage()
+	end)
 end
 
 function state.branches.render()
+	local list = state.branches
+	local branches = get_branches(list.tab)
+	if list.tab == "remote" and #branches == 0 then
+		list.tab = "local" -- nothing to show there
+		branches = get_branches(list.tab)
+	end
+
 	local rows = {}
-	for _, branch in ipairs(get_branches()) do
+	local stash_count = list.tab == "local" and #get_stashes() or 0
+	if stash_count > 0 then
+		table.insert(rows, { text = ("  Stashes (%d)"):format(stash_count), item = stashes })
+	end
+	for _, branch in ipairs(branches) do
 		table.insert(rows, { text = (branch.is_current and "* " or "  ") .. branch.name, item = branch })
 	end
-	set_list(state.branches, { { title = "Branches", rows = rows } })
+	set_list(list, { { title = "Branches", rows = rows } })
 end
 
 -- From top to bottom.
@@ -634,10 +1780,9 @@ local function get_current_list()
 	end
 end
 
--- Returns the selected file or commit and its line number.
-local function get_selected(list)
-	local line = vim.api.nvim_win_get_cursor(list.win)[1]
-	return list.items[line], line
+-- Returns whether the rest of the commits is still coming.
+local function is_loading(list)
+	return list.shown ~= nil and list.shown.task ~= nil
 end
 
 -- Updates the titles: "Staged (2/6)" for the section you're in, "Staged (6)" for
@@ -668,7 +1813,24 @@ local function update_titles(list)
 		end
 	end
 
-	set_winbar(list.win, top_title)
+	local suffix = ""
+	if list.tabs and not list.hides_tabs then
+		for _, tab in ipairs(list.tabs) do
+			local group = tab == list.tab and "GitviewActiveTab" or "GitviewTab"
+			suffix = suffix .. ("%%#Normal# %%#%s# %s "):format(group, tab)
+		end
+		suffix = suffix .. "%#Normal#"
+	end
+	if is_loading(list) then
+		suffix = suffix .. " loading… "
+	end
+	if list == state.commits and state.branch ~= stashes and next(state.filters) then
+		suffix = suffix .. (" %%#GitviewFilter#▼%d%%#Normal# "):format(vim.tbl_count(state.filters))
+	end
+	if list == get_current_list() then
+		suffix = suffix .. get_mode_label()
+	end
+	set_winbar(list.win, top_title, suffix)
 end
 
 -- Marks the selected line, so you can still see it from another window. We don't
@@ -686,26 +1848,37 @@ end
 
 -- Selects an item by its id, returns false if it isn't in the list.
 local function select_item(list, id)
+	local found = id and list.content and list.content.find_commit(id)
 	for line, item in pairs(list.items) do
 		if item.id == id then
-			vim.api.nvim_win_set_cursor(list.win, { line, 0 })
-			highlight_selected(list)
-			return true
+			found = line
 		end
 	end
-	return false
+	if found then
+		vim.api.nvim_win_set_cursor(list.win, { found, 0 })
+		highlight_selected(list)
+	end
+	return found and true or false
 end
 
 -- If no item is selected, selects the closest one in the given direction, or in
 -- the other direction if there is none.
 local function select_closest(list, upwards)
-	vim.api.nvim_win_call(list.win, function()
-		-- Only items are indented. Flags: b = backwards, c = accept the current
-		-- line, W = don't wrap around.
-		if vim.fn.search("^  ", upwards and "bcW" or "cW") == 0 then
-			vim.fn.search("^  ", upwards and "cW" or "bcW")
+	local line = vim.api.nvim_win_get_cursor(list.win)[1]
+	local line_count = vim.api.nvim_buf_line_count(list.buf)
+	local function find(last_line, step)
+		for i = line, last_line, step do
+			if list.items[i] then
+				return i
+			end
 		end
-	end)
+	end
+
+	local up, down = find(1, -1), find(line_count, 1)
+	local closest = upwards and (up or down) or not upwards and (down or up)
+	if closest then
+		vim.api.nvim_win_set_cursor(list.win, { closest, 0 })
+	end
 	highlight_selected(list)
 end
 
@@ -745,20 +1918,163 @@ local function render_from_top(list)
 	scroll_to_top(list)
 end
 
--- Shows the files of a commit, starting at the first one.
-local function show_commit(commit)
-	if commit.id ~= state.commit.id then
-		state.commit = commit
-		render_from_top(state.files)
+-- If you've filtered on a file: selects that file in the list of files.
+local function select_filtered_file()
+	for _, file in pairs(state.files.items) do
+		if file.path == state.filters.file then
+			select_item(state.files, file.id)
+			return
+		end
 	end
 end
 
--- Shows the commits of a branch, starting at the newest one.
+-- Shows the files of a commit, starting at the first one. commit is nil if there are none.
+local function show_commit(commit)
+	commit = commit or no_commit
+	if commit ~= load_more and commit.id ~= state.commit.id then
+		state.commit = commit
+		render_from_top(state.files)
+		select_filtered_file()
+	end
+end
+
+-- In the graph: selects the commit a branch is at, or the next one if it's greyed out.
+-- Returns false if the branch isn't there.
+local function select_branch_tip(branch)
+	local list = state.commits
+	local line = branch and list.ref_lines[branch.id]
+	if not line then
+		return false
+	end
+	vim.api.nvim_win_set_cursor(list.win, { line, 0 })
+	select_closest(list, false)
+	return true
+end
+
+-- Does something once all commits are loaded, unless you've moved in the list by then.
+local function when_loaded(action)
+	local list = state.commits
+	if is_loading(list) then
+		list.when_loaded = { action = action, line = select(2, get_selected(list)) }
+	end
+end
+
+-- Puts the commits that were loaded in the background in the list, without moving in it.
+function finish_loading(content)
+	local list, waiting = state.commits, state.commits.when_loaded
+	list.when_loaded = nil
+	if not is_open(list.win) then
+		return
+	end
+
+	local item, line = get_selected(list)
+	local view = vim.api.nvim_win_call(list.win, vim.fn.winsaveview)
+	set_commits(content)
+	vim.api.nvim_win_call(list.win, function()
+		vim.fn.winrestview(view)
+	end)
+	-- If you were on "Load more": stay on that line, the first new commit is there now.
+	if not item or item == load_more or not select_item(list, item.id) then
+		select_closest(list, true)
+	end
+	if waiting and waiting.line == line then
+		waiting.action()
+	end
+
+	-- Another commit may be selected now. Unless you're working in the diff.
+	local commit = get_selected(list)
+	if commit and commit.id ~= state.commit.id and get_current_list() then
+		show_commit(commit)
+		show_selected_file()
+	end
+end
+
+-- Loads more commits, without moving in the list.
+local function set_commit_limit(limit)
+	local list = state.commits
+	state.commit_limit = limit
+	local view = vim.api.nvim_win_call(list.win, vim.fn.winsaveview)
+	list.render()
+	vim.api.nvim_win_call(list.win, function()
+		vim.fn.winrestview(view)
+	end)
+	select_closest(list, true)
+end
+
+-- In the graph: goes to a branch, and loads more commits if it's not there yet.
+local function go_to_branch(branch)
+	if not branch or select_branch_tip(branch) then
+		return
+	end
+	if is_loading(state.commits) then
+		when_loaded(function()
+			go_to_branch(branch)
+		end)
+		return
+	end
+
+	-- Only the hashes, in the same order as in the graph.
+	local hashes = git({
+		"rev-list",
+		"--topo-order",
+		"--max-count=" .. max_automatic_limit,
+		"--branches",
+		"--remotes",
+		"HEAD",
+		"--",
+	})
+	local tip = git({ "rev-parse", "--verify", branch.id .. "^{commit}" })
+	local position = nil
+	for i, hash in ipairs(vim.split(hashes or "", "\n")) do
+		if tip and hash == vim.trim(tip) then
+			position = i
+			break
+		end
+	end
+	if not position then
+		vim.notify(("gitview: %s isn't among the latest %d commits"):format(branch.name, max_automatic_limit))
+		return
+	end
+
+	local limit = state.commit_limit
+	while limit < position do
+		limit = limit * 2
+	end
+	set_commit_limit(limit)
+	if not select_branch_tip(branch) then
+		when_loaded(function()
+			select_branch_tip(branch)
+		end)
+	end
+end
+
+-- Selects a commit, after the list of commits has changed completely. If it's not in
+-- there, the graph goes to the selected branch instead.
+local function select_commit(id)
+	local function select()
+		if not select_item(state.commits, id) and is_graph_shown() then
+			go_to_branch(state.branch)
+		end
+	end
+	select()
+	if get_selected(state.commits) and get_selected(state.commits).id ~= id then
+		when_loaded(select) -- it may still come
+	end
+end
+
+-- Shows the commits of a branch, starting at the newest one. The graph already has all
+-- branches, so there this only moves to the branch.
 local function show_branch(branch)
-	if branch.id ~= state.branch.id then
-		state.branch = branch
+	if state.branch and branch.id == state.branch.id then
+		return
+	end
+	local had_graph = is_graph_shown()
+	state.branch = branch
+	if not (had_graph and is_graph_shown()) then
 		render_from_top(state.commits)
-		show_commit(get_selected(state.commits))
+	end
+	if is_graph_shown() then
+		go_to_branch(branch)
 	end
 end
 
@@ -768,6 +2084,7 @@ local function show_selected(list)
 	local item = get_selected(list)
 	if item and list == state.branches then
 		show_branch(item)
+		show_commit(get_selected(state.commits))
 	elseif item and list == state.commits then
 		show_commit(item)
 	end
@@ -779,7 +2096,12 @@ end
 local function preview_selected(list)
 	local item = get_selected(list)
 	vim.defer_fn(function()
-		if get_current_list() == list and get_selected(list) == item then
+		-- In text mode you can be on a line that isn't an item, keep the last diff then.
+		local is_on_text = not item and state.is_text_mode
+		local item_now = get_current_list() == list and get_selected(list)
+		-- By id, because you get a new table for a commit each time, see compact().
+		local is_same = item_now ~= false and (item_now and item_now.id) == (item and item.id)
+		if is_same and not is_on_text then
 			show_selected(list)
 		end
 	end, preview_delay_ms)
@@ -788,7 +2110,7 @@ end
 -- Titles and empty lines can't be selected: carry on to the next item.
 local function skip_titles(list)
 	local item, line = get_selected(list)
-	if not item then
+	if not item and not state.is_text_mode then
 		select_closest(list, line < list.last_line)
 	end
 	highlight_selected(list)
@@ -797,9 +2119,18 @@ end
 
 -- <CR>: from a branch to its commits, to a commit's files, to a file's diff.
 local function enter_selected(list)
-	if get_selected(list) then
+	if get_selected(list) == load_more then
+		-- The first new commit comes on this line.
+		if not is_loading(list) then
+			set_commit_limit(state.commit_limit * 2)
+			show_selected(list)
+		end
+	elseif get_selected(list) then
 		show_selected(list) -- in case the preview hasn't caught up yet
 		if list == state.branches then
+			if is_graph_shown() and select_branch_tip(get_selected(list)) then
+				show_selected(list) -- you may have moved elsewhere in the graph
+			end
 			vim.api.nvim_set_current_win(state.commits.win)
 		elseif list == state.commits then
 			vim.api.nvim_set_current_win(state.files.win)
@@ -823,19 +2154,27 @@ end
 
 local function refresh_lists()
 	-- In this order, because each list depends on what's selected in the previous.
-	local was_current = state.branch and state.branch.is_current
+	local old_branch = state.branch
 	refresh_list(state.branches)
 	local branch = get_selected(state.branches)
-	if was_current and branch and not branch.is_current then
-		-- You switched to another branch, in lazygit for example, so follow you.
+	-- You switched to another branch, in lazygit for example, so follow you.
+	local has_switched = old_branch and old_branch.is_current and branch and not branch.is_current
+	-- Or your last stash is gone.
+	if has_switched or (old_branch == stashes and branch ~= stashes) then
 		branch = get_current_branch() or branch
 		select_item(state.branches, branch.id)
 	end
 	state.branch = branch
 
 	refresh_list(state.commits)
-	state.commit = get_selected(state.commits)
+	local old_commit, commit = state.commit, get_selected(state.commits) or no_commit
+	if commit ~= load_more then
+		state.commit = commit
+	end
 	refresh_list(state.files)
+	if state.commit.id ~= old_commit.id then
+		select_filtered_file()
+	end
 end
 
 local function refresh()
@@ -882,7 +2221,7 @@ local function toggle_staged()
 		return
 	end
 	if file.commit_id then
-		vim.notify("gitview: this file is part of a commit", vim.log.levels.WARN)
+		vim.notify("gitview: this file is part of a commit or stash", vim.log.levels.WARN)
 		return
 	end
 	if not file.staged and has_unsaved_changes(file) then
@@ -1142,7 +2481,715 @@ function open_conflict(file)
 	end
 end
 
--- 6. Tab and windows ---------------------------------------------------------
+-- 6. Actions -----------------------------------------------------------------
+--
+-- What you can do with git, besides staging. Their keys are in get_keys().
+
+local function warn(message)
+	vim.notify("gitview: " .. message, vim.log.levels.WARN)
+end
+
+local function confirm(question)
+	return vim.fn.confirm(question, "&Yes\n&No", 2) == 1
+end
+
+-- Runs a git command that changes something, but isn't about one file. Not with git():
+-- its --literal-pathspecs also applies to commands that git runs itself, and then "stash"
+-- leaves untracked files behind.
+local function run_git(args)
+	local command = vim.list_extend({ "git" }, args)
+	local result = vim.system(command, { cwd = state.root }):wait()
+	if result.code ~= 0 then
+		vim.notify("gitview: " .. vim.trim(result.stderr), vim.log.levels.ERROR)
+	end
+end
+
+-- Opens a popup in the middle of the screen. Returns its window.
+local function open_popup(buf, width, height, title, footer)
+	vim.bo[buf].bufhidden = "wipe"
+	return vim.api.nvim_open_win(buf, true, {
+		relative = "editor",
+		row = math.max(math.floor((vim.o.lines - height) / 2) - 1, 0),
+		col = math.max(math.floor((vim.o.columns - width) / 2), 0),
+		width = math.min(width, vim.o.columns - 2),
+		height = math.min(height, vim.o.lines - 4),
+		style = "minimal",
+		border = "rounded",
+		title = " " .. title .. " ",
+		footer = footer,
+	})
+end
+
+-- These actions are about your uncommitted changes, so only do them when you see those.
+local function is_uncommitted_shown()
+	if state.commit ~= uncommitted then
+		warn('select "Uncommitted changes" in the commits first')
+	end
+	return state.commit == uncommitted
+end
+
+-- Returns whether one of the files has changes you haven't saved yet, and warns you.
+local function warn_unsaved(files)
+	for _, file in ipairs(files) do
+		if has_unsaved_changes(file) then
+			warn("save " .. file.path .. " first")
+			return true
+		end
+	end
+	return false
+end
+
+-- Returns the full path of a file that git keeps for itself, like "MERGE_HEAD", or nil
+-- if it doesn't exist now.
+local function get_git_file(name)
+	local path = vim.trim(git({ "rev-parse", "--path-format=absolute", "--git-path", name }) or "")
+	return vim.uv.fs_stat(path) and path
+end
+
+-- After git has changed your files: updates the lists and the buffers of those files.
+local function refresh_files()
+	refresh()
+	-- Files that are gone now, but were loaded for a preview. Neovim would warn you
+	-- about each of them. If you opened it yourself, it should.
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		local is_preview = vim.bo[buf].buftype == "" and not vim.bo[buf].buflisted and not vim.bo[buf].modified
+		local name = vim.api.nvim_buf_get_name(buf)
+		local is_ours = is_preview and vim.startswith(name, state.root .. "/")
+		if is_ours and not vim.uv.fs_stat(name) and #vim.fn.win_findbuf(buf) == 0 then
+			vim.api.nvim_buf_delete(buf, {})
+		end
+	end
+	vim.cmd("checktime")
+end
+
+-- Runs "git commit" in the background, because your hooks can take a while.
+local function run_commit(args, message)
+	if state.is_committing then
+		warn("still busy with the previous commit")
+		return
+	end
+	state.is_committing = true
+	-- Not with git(), for the same reason as in run_git(): your hooks run git too.
+	local command = vim.list_extend({ "git", "commit", "--file=-" }, args)
+	vim.system(command, { cwd = state.root, stdin = message }, function(result)
+		vim.schedule(function()
+			state.is_committing = false
+			if result.code == 0 then
+				state.commit_draft = nil
+				vim.notify("gitview: " .. vim.split(result.stdout, "\n")[1])
+			else
+				-- "Nothing to commit" is in stdout, most other problems are in stderr.
+				local reason = vim.trim(result.stderr .. "\n" .. result.stdout)
+				vim.notify("gitview: not committed. " .. reason, vim.log.levels.ERROR)
+			end
+			if state.tab == vim.api.nvim_get_current_tabpage() then
+				refresh() -- in another tabpage it happens when you come back
+			end
+		end)
+	end)
+end
+
+-- Opens a popup to write a commit message, and calls on_done with it.
+local function edit_message(title, message, on_done)
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(message, "\n"))
+	local win = open_popup(buf, 76, 12, title, " <CR> in normal mode: commit   q cancel ")
+	vim.bo[buf].filetype = "gitcommit"
+
+	local function close()
+		vim.api.nvim_win_close(win, true)
+		if is_open(state.files.win) then
+			vim.api.nvim_set_current_win(state.files.win)
+		end
+	end
+	vim.keymap.set("n", "q", close, { buffer = buf, nowait = true, desc = "Cancel" })
+	vim.keymap.set("n", "<CR>", function()
+		local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
+		if text == "" then
+			warn("the message is empty")
+			return
+		end
+		close()
+		on_done(text)
+	end, { buffer = buf, nowait = true, desc = "Commit" })
+	if message == "" then
+		vim.cmd("startinsert")
+	end
+	return buf
+end
+
+-- During a merge, this also finishes the merge.
+local function commit()
+	if not is_uncommitted_shown() then
+		return
+	end
+	local _, staged, conflicts = get_files()
+	local is_merge = get_git_file("MERGE_HEAD")
+	if #conflicts > 0 then
+		warn("resolve the conflicts first")
+		return
+	elseif #staged == 0 and not is_merge then
+		warn("nothing is staged")
+		return
+	end
+
+	local message = state.commit_draft
+	local prepared = not message and get_git_file("MERGE_MSG")
+	if prepared then
+		-- Git has already written a message, "Merge branch 'feature'". Without the
+		-- comments: those are only left out if git opens the editor itself.
+		local lines = vim.tbl_filter(function(line)
+			return not vim.startswith(line, "#")
+		end, vim.fn.readfile(prepared))
+		message = vim.trim(table.concat(lines, "\n"))
+	end
+	local title = is_merge and "Finish the merge" or ("Commit %d staged file%s"):format(#staged, #staged == 1 and "" or "s")
+	local buf = edit_message(title, message or "", function(text)
+		run_commit({}, text)
+	end)
+	-- If you cancel, or a hook refuses it, you get your message back next time.
+	vim.api.nvim_create_autocmd("BufWinLeave", {
+		buffer = buf,
+		callback = function()
+			local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
+			state.commit_draft = text ~= "" and text or nil
+		end,
+	})
+end
+
+-- Changes the message of the last commit, and adds what's staged to it.
+local function amend()
+	if not is_uncommitted_shown() then
+		return
+	end
+	local _, staged, conflicts = get_files()
+	if #conflicts > 0 or get_git_file("MERGE_HEAD") then
+		warn("finish the merge first")
+		return
+	end
+	local message = vim.trim(git({ "log", "--max-count=1", "--format=%B", "--no-show-signature", "--ignore-missing", "HEAD", "--" }) or "")
+	if message == "" then
+		warn("there's no commit to amend yet")
+		return
+	end
+	local remotes = git({ "branch", "--remotes", "--contains", "HEAD" }) or ""
+	if remotes ~= "" and not confirm("You've already pushed this commit. Amending it means you'll have to force push. Go on?") then
+		return
+	end
+	local title = #staged == 0 and "Amend: only the message" or ("Amend: add %d staged file%s"):format(#staged, #staged == 1 and "" or "s")
+	edit_message(title, message, function(text)
+		run_commit({ "--amend" }, text)
+	end)
+end
+
+-- Throws away the unstaged changes in the selected file.
+local function discard()
+	local list = state.files
+	local file, line = get_selected(list)
+	if not is_uncommitted_shown() or not file then
+		return
+	elseif file.conflicted then
+		warn("this file has conflicts, resolve them or abort the merge")
+		return
+	elseif file.staged then
+		warn("unstage it first")
+		return
+	elseif not file.status:match("[MDT?]") or vim.endswith(file.path, "/") then
+		warn("can't discard this one, please do it in lazygit") -- "git add -N", or another repository
+		return
+	elseif warn_unsaved({ file }) then
+		return
+	end
+
+	if file.status == "?" then
+		if not confirm(("Delete %s? Git doesn't have a copy of it."):format(file.path)) then
+			return
+		end
+		git({ "clean", "--force", "--quiet", "--", file.path })
+	else
+		if not confirm(("Discard the unstaged changes in %s?"):format(file.path)) then
+			return
+		end
+		git({ "restore", "--worktree", "--", file.path })
+	end
+	local neighbour = list.items[line + 1] or list.items[line - 1]
+	select_item(list, neighbour and neighbour.id)
+	refresh_files()
+end
+
+local function stash()
+	if not is_uncommitted_shown() then
+		return
+	end
+	local unstaged, staged, conflicts = get_files()
+	if #conflicts > 0 then
+		warn("resolve the conflicts first")
+		return
+	elseif #unstaged + #staged == 0 then
+		warn("there's nothing to stash")
+		return
+	elseif warn_unsaved(unstaged) or warn_unsaved(staged) then
+		return
+	end
+	vim.ui.input({ prompt = "Stash message (optional): " }, function(message)
+		if not message then
+			return -- cancelled
+		end
+		local args = { "stash", "push", "--quiet", "--include-untracked" }
+		if vim.trim(message) ~= "" then
+			vim.list_extend(args, { "--message", vim.trim(message) })
+		end
+		run_git(args)
+		refresh_files()
+	end)
+end
+
+local function abort_merge()
+	if not is_uncommitted_shown() then
+		return
+	elseif not get_git_file("MERGE_HEAD") then
+		warn("there's no merge to abort")
+		return
+	end
+	local unstaged, staged, conflicts = get_files()
+	if warn_unsaved(conflicts) or warn_unsaved(unstaged) or warn_unsaved(staged) then
+		return
+	end
+	if confirm("Abort the merge? You'll lose the conflicts you've already resolved.") then
+		run_git({ "merge", "--abort" })
+		refresh_files()
+	end
+end
+
+-- 7. Modes -------------------------------------------------------------------
+--
+-- The lists have two modes. In navigation mode, single keys do things. In text mode
+-- they're normal buffers, for moving around in the text and copying from it.
+--   i        navigation -> text mode, and back
+--   <Esc>    text -> navigation mode
+--
+-- The diff always has normal keys, except:
+--   <Esc>    back to the list you came from
+--   q        closes the view, only in navigation mode
+
+-- Moves to the next list (step = 1) or the previous one (step = -1).
+local function move_to_list(step)
+	local lists = get_lists()
+	for i, list in ipairs(lists) do
+		if list == get_current_list() then
+			local next_index = (i - 1 + step) % #lists + 1 -- wraps around
+			vim.api.nvim_set_current_win(lists[next_index].win)
+			return
+		end
+	end
+end
+
+-- Switches between local and remote branches.
+local function switch_branches_tab()
+	local list = state.branches
+	local selected = get_selected(list)
+	if selected then
+		-- For the branch you're on we remember nothing: if you've switched to another
+		-- one by the time you come back, that's the one to select.
+		list.selected_ids[list.tab] = not selected.is_current and selected.id or nil
+	end
+
+	local new_tab = list.tab == "local" and "remote" or "local"
+	list.tab = new_tab
+	render_from_top(list)
+	if list.tab ~= new_tab then
+		vim.notify("gitview: there are no remote branches")
+	end
+
+	if not select_item(list, list.selected_ids[list.tab]) and list.tab == "local" then
+		local current = get_current_branch()
+		select_item(list, current and current.id)
+	end
+	scroll_to_top(list)
+	show_selected(list)
+end
+
+-- Switches between the commits of one branch and the graph of all of them. Stays on the
+-- same commit if it's in both.
+local function switch_commits_tab()
+	local list = state.commits
+	if list.hides_tabs then
+		return
+	end
+	local selected = get_selected(list)
+	list.tab = list.tab == "branch" and "graph" or "branch"
+	render_from_top(list)
+	select_commit(selected and selected.id)
+	show_selected(list)
+end
+
+-- Changes the filters and updates everything. filters is like state.filters.
+local function set_filters(filters)
+	if vim.deep_equal(filters, state.filters) then
+		return
+	end
+	state.filters = filters
+	if next(filters) and state.branch == stashes then
+		-- Filters are for commits, so go to the branch you're on.
+		state.branch = get_current_branch()
+		select_item(state.branches, state.branch and state.branch.id)
+	end
+
+	-- Stay on the same commit if we can.
+	local old_id = state.commit.id
+	render_from_top(state.commits)
+	select_commit(old_id)
+	local commit = get_selected(state.commits) or no_commit
+	state.commit = commit ~= load_more and commit or no_commit
+	render_from_top(state.files)
+	select_filtered_file()
+	show_selected_file()
+end
+
+-- Returns a copy of the filters with one of them changed. An empty value removes it.
+local function with_filter(key, value)
+	local filters = vim.deepcopy(state.filters)
+	filters[key] = value ~= "" and value or nil
+	return filters
+end
+
+-- Shows the commits that changed the selected file.
+local function show_history()
+	local file = get_selected(state.files)
+	if file then
+		set_filters(with_filter("file", file.path))
+		vim.api.nvim_set_current_win(state.commits.win)
+	end
+end
+
+-- Asks for the value of a filter. on_done is called after it's changed.
+local function edit_filter(field, on_done)
+	local default = state.filters[field.key]
+	if field.key == "file" and not default then
+		local selected = get_selected(state.files)
+		default = selected and selected.path
+	end
+	vim.ui.input({ prompt = field.label .. ": ", default = default }, function(value)
+		if not value then
+			return -- cancelled
+		end
+		value = vim.trim(value)
+		if field.key == "file" and vim.startswith(value, state.root .. "/") then
+			value = value:sub(#state.root + 2) -- git wants it relative to the repository
+		end
+		set_filters(with_filter(field.key, value))
+		on_done()
+	end)
+end
+
+-- Opens a popup with all filters.
+local function open_filters()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].bufhidden = "wipe"
+	local win = vim.api.nvim_open_win(buf, true, {
+		relative = "win",
+		win = state.commits.win,
+		row = 1,
+		col = 2,
+		width = 48,
+		height = #filter_fields,
+		style = "minimal",
+		border = "rounded",
+		title = " Filters ",
+		footer = " <CR> edit  x clear  X clear all  q close ",
+	})
+	vim.wo[win][0].cursorline = true
+
+	local function render()
+		if not vim.api.nvim_buf_is_valid(buf) then
+			return
+		end
+		local lines = {}
+		for _, field in ipairs(filter_fields) do
+			table.insert(lines, (" %-8s %s"):format(field.label, state.filters[field.key] or "-"))
+		end
+		vim.bo[buf].modifiable = true
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+		vim.bo[buf].modifiable = false
+	end
+	local function get_field()
+		return filter_fields[vim.api.nvim_win_get_cursor(win)[1]]
+	end
+	local function close()
+		vim.api.nvim_win_close(win, true)
+		vim.api.nvim_set_current_win(state.commits.win)
+	end
+	local function map(key, action)
+		vim.keymap.set("n", key, action, { buffer = buf, nowait = true })
+	end
+
+	map("<CR>", function()
+		edit_filter(get_field(), render)
+	end)
+	map("x", function()
+		set_filters(with_filter(get_field().key, nil))
+		render()
+	end)
+	map("X", function()
+		set_filters({})
+		render()
+	end)
+	map("q", close)
+	map("<Esc>", close)
+	map("f", close)
+	render()
+end
+
+local restore_sizes -- defined in "Tab and windows"
+
+-- Makes the lists half as wide as the screen, or as wide as they were before.
+local function toggle_wide_lists()
+	if state.narrow_width then
+		state.lists_width, state.narrow_width = state.narrow_width, nil
+	else
+		state.narrow_width = vim.api.nvim_win_get_width(state.files.win)
+		state.lists_width = math.floor(vim.o.columns / 2)
+	end
+	restore_sizes()
+end
+
+local set_text_mode -- defined below, one of the keys needs it
+local open_help -- the same
+
+-- Returns the keys of a list in navigation mode: its own, and those that all lists have.
+-- The menu shows the same tables, so a new action only has to be added here. Each is
+-- { keys = {...}, desc = "...", command = "git ...", run = function }. command is only
+-- for the menu, and only there if the key runs a git command.
+local function get_keys(list)
+	local own = {
+		files = {
+			{ keys = { "s", "<Space>" }, desc = "Stage or unstage the file", command = "git add / git reset", run = toggle_staged },
+			{ keys = { "c" }, desc = "Commit what's staged, or finish a merge", command = "git commit", run = commit },
+			{ keys = { "A" }, desc = "Amend the last commit", command = "git commit --amend", run = amend },
+			{ keys = { "d" }, desc = "Discard the changes in the file", command = "git restore / git clean", run = discard },
+			{ keys = { "S" }, desc = "Stash all changes", command = "git stash push", run = stash },
+			{ keys = { "M" }, desc = "Abort the merge", command = "git merge --abort", run = abort_merge },
+			{ keys = { "H" }, desc = "Filter the commits on this file", run = show_history },
+		},
+		commits = {
+			{ keys = { "<Tab>" }, desc = "Switch between one branch and the graph", run = switch_commits_tab },
+		},
+		branches = {
+			{ keys = { "<Tab>" }, desc = "Switch between local and remote", run = switch_branches_tab },
+		},
+	}
+	local common = {
+		{
+			keys = { "l", "<Right>" },
+			desc = "Next list",
+			run = function()
+				move_to_list(1)
+			end,
+		},
+		{
+			keys = { "h", "<Left>" },
+			desc = "Previous list",
+			run = function()
+				move_to_list(-1)
+			end,
+		},
+		{
+			keys = { "<CR>" },
+			desc = "Go to its commits, files or diff",
+			run = function()
+				enter_selected(list)
+			end,
+		},
+		{ keys = { "f" }, desc = "Filter the commits", run = open_filters },
+		{
+			keys = { "<BS>" },
+			desc = "Clear all filters",
+			run = function()
+				set_filters({})
+			end,
+		},
+		{ keys = { "w" }, desc = "Widen the lists, or make them narrow", run = toggle_wide_lists },
+		{ keys = { "R" }, desc = "Refresh", run = refresh },
+		{
+			keys = { "i" },
+			desc = "Text mode, <Esc> goes back",
+			run = function()
+				set_text_mode(true)
+			end,
+		},
+		{
+			keys = { "?" },
+			desc = "This menu",
+			run = function()
+				open_help(list)
+			end,
+		},
+		{ keys = { "q" }, desc = "Close", run = M.close_ui },
+	}
+	return own[list.name], common
+end
+
+-- Opens the menu with all keys of a list. The list's own keys also work in there.
+function open_help(list)
+	local own, common = get_keys(list)
+	local lines, entries, headings, commands = {}, {}, {}, {}
+	local function add_section(title, section)
+		table.insert(lines, title)
+		table.insert(headings, #lines)
+		for _, entry in ipairs(section) do
+			local text = ("  %-12s %-42s"):format(table.concat(entry.keys, " "), entry.desc)
+			if entry.command then
+				table.insert(commands, { line = #lines, col = #text })
+				text = text .. entry.command
+			end
+			table.insert(lines, text)
+			entries[#lines] = entry
+		end
+	end
+	add_section(list.name:gsub("^%l", string.upper), own)
+	table.insert(lines, "")
+	add_section("All lists", common)
+
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.bo[buf].modifiable = false
+	for _, line in ipairs(headings) do
+		vim.api.nvim_buf_set_extmark(buf, namespace, line - 1, 0, { line_hl_group = "Title" })
+	end
+	for _, command in ipairs(commands) do
+		vim.api.nvim_buf_set_extmark(buf, namespace, command.line, command.col, {
+			end_col = #lines[command.line + 1],
+			hl_group = "Comment",
+		})
+	end
+	local win = open_popup(buf, 84, #lines, "Keys", " press a key, or <CR> on a line   q close ")
+	vim.wo[win][0].cursorline = true
+	vim.wo[win][0].wrap = false
+	vim.api.nvim_win_set_cursor(win, { 2, 0 })
+
+	local function close()
+		vim.api.nvim_win_close(win, true)
+		vim.api.nvim_set_current_win(list.win)
+	end
+	local function map(key, action)
+		vim.keymap.set("n", key, action, { buffer = buf, nowait = true })
+	end
+	for _, entry in ipairs(own) do
+		for _, key in ipairs(entry.keys) do
+			map(key, function()
+				close()
+				entry.run()
+			end)
+		end
+	end
+	map("<CR>", function()
+		local entry = entries[vim.api.nvim_win_get_cursor(win)[1]]
+		if entry then
+			close()
+			entry.run()
+		end
+	end)
+	for _, key in ipairs({ "q", "?", "<Esc>" }) do
+		map(key, close)
+	end
+end
+
+-- Sets the keys of a list for the current mode.
+local function update_keys(list)
+	local own, common = get_keys(list)
+	for _, entry in ipairs(vim.list_extend(own, common)) do
+		for _, key in ipairs(entry.keys) do
+			if state.is_text_mode then
+				pcall(vim.keymap.del, "n", key, { buffer = list.buf })
+			else
+				-- nowait: don't wait for longer mappings that start with the same key.
+				-- Except for <Space>, that may be your leader.
+				local options = { buffer = list.buf, desc = entry.desc, nowait = key ~= "<Space>" }
+				vim.keymap.set("n", key, entry.run, options)
+			end
+		end
+	end
+
+	if state.is_text_mode then
+		for _, key in ipairs({ "i", "<Esc>" }) do
+			vim.keymap.set("n", key, function()
+				set_text_mode(false)
+			end, { buffer = list.buf, desc = "Back to navigation mode", nowait = true })
+		end
+	else
+		pcall(vim.keymap.del, "n", "<Esc>", { buffer = list.buf })
+	end
+end
+
+-- Returns the diff pane you're in, or nil. Also nil if something else was opened in
+-- it, restore_layout() is about to move that elsewhere.
+local function get_current_pane()
+	local win = vim.api.nvim_get_current_win()
+	for _, pane in ipairs(get_panes()) do
+		if pane.win == win and pane.buf == vim.api.nvim_win_get_buf(win) then
+			return pane
+		end
+	end
+end
+
+-- Gives the diff pane you're in its extra keys, and removes them from the one you
+-- left. We can't just leave them there: one of the panes shows your real file, and
+-- in your other tabpages that should have its normal keys.
+local function update_pane_keys()
+	local old = state.pane_keys
+	if old and vim.api.nvim_buf_is_valid(old.buf) then
+		for key, replaced in pairs(old.replaced) do
+			pcall(vim.keymap.del, "n", key, { buffer = old.buf })
+			if replaced.buffer == 1 then -- the buffer had its own mapping for this key
+				vim.api.nvim_buf_call(old.buf, function()
+					vim.fn.mapset("n", false, replaced)
+				end)
+			end
+		end
+	end
+	state.pane_keys = nil
+
+	local pane = get_current_pane()
+	if not pane then
+		return
+	end
+	local keys = { ["<Esc>"] = { M.toggle_ui, "Back to the list" } }
+	if not state.is_text_mode then
+		keys.q = { M.close_ui, "Close" }
+	end
+	state.pane_keys = { buf = pane.buf, replaced = {} }
+	for key, entry in pairs(keys) do
+		state.pane_keys.replaced[key] = vim.fn.maparg(key, "n", false, true)
+		vim.keymap.set("n", key, entry[1], { buffer = pane.buf, desc = entry[2], nowait = true })
+	end
+end
+
+-- Runs when you enter a window, or when the diff shows something else.
+function update_panes()
+	update_pane_keys()
+	local current_win = vim.api.nvim_get_current_win()
+	for _, pane in ipairs(get_panes()) do
+		if pane.side and is_open(pane.win) and vim.api.nvim_win_get_buf(pane.win) == pane.buf then
+			set_winbar(pane.win, get_side_title(pane.side), pane.win == current_win and get_mode_label() or nil)
+		end
+	end
+end
+
+function set_text_mode(is_text_mode)
+	state.is_text_mode = is_text_mode
+	for _, list in ipairs(get_lists()) do
+		update_keys(list)
+		if not is_text_mode then
+			-- Back to the start of the line, and onto an item.
+			local line = vim.api.nvim_win_get_cursor(list.win)[1]
+			vim.api.nvim_win_set_cursor(list.win, { line, 0 })
+			select_closest(list, false)
+		end
+		highlight_selected(list)
+	end
+end
+
+-- 8. Tab and windows ---------------------------------------------------------
 
 local function open_list(list, position, selected_id)
 	-- Unlisted scratch buffer, deleted once its window closes.
@@ -1151,24 +3198,16 @@ local function open_list(list, position, selected_id)
 	-- The name lets us recognise it in a saved session, see remove_leftovers().
 	vim.api.nvim_buf_set_name(list.buf, "gitview://" .. list.name)
 
-	local function map(key, action, desc)
-		vim.keymap.set("n", key, action, { buffer = list.buf, desc = desc })
-	end
-	map("<CR>", function()
-		enter_selected(list)
-	end, "Go to its commits, files or diff")
-	map("R", refresh, "Refresh")
-	map("q", M.toggle_ui, "Close")
-	if list == state.files then
-		map("s", toggle_staged, "Stage/unstage file")
-	end
+	update_keys(list)
 
 	list.win = vim.api.nvim_open_win(list.buf, false, position)
+	list.shown, list.content = nil, nil -- the new buffer is still empty
 	local options = vim.wo[list.win][0] -- [0]: only for this buffer in this window
 	options.number = false
 	options.relativenumber = false
 	options.signcolumn = "no"
 	options.wrap = false
+	options.foldmethod = "manual"
 	options.cursorline = false -- see highlight_selected()
 	if vim.o.laststatus ~= 3 then
 		-- Neovim can't hide the status line of one window, so draw a separator there.
@@ -1221,11 +3260,22 @@ local function ensure_lists()
 end
 
 -- Gives the panes the sizes you last gave them.
-local function restore_sizes()
+function restore_sizes()
 	vim.api.nvim_win_set_width(state.files.win, state.lists_width)
 	vim.cmd("wincmd =") -- evens out the diff, the lists have a fixed size
-	vim.api.nvim_win_set_height(state.branches.win, state.branches.height)
-	vim.api.nvim_win_set_height(state.commits.win, state.commits.height)
+
+	-- From top to bottom, so each list trades lines with the one below it. That only
+	-- works without 'winfixheight', with it Neovim may pick another window.
+	local files, commits, branches = state.files.win, state.commits.win, state.branches.win
+	local total = 0
+	for _, win in ipairs({ files, commits, branches }) do
+		total = total + vim.api.nvim_win_get_height(win)
+	end
+	vim.wo[commits].winfixheight, vim.wo[branches].winfixheight = false, false
+	vim.api.nvim_win_set_height(files, math.max(1, total - state.commits.height - state.branches.height))
+	vim.api.nvim_win_set_height(commits, state.commits.height)
+	vim.wo[commits].winfixheight, vim.wo[branches].winfixheight = true, true
+
 	for _, list in ipairs(get_lists()) do
 		scroll_to_top(list)
 	end
@@ -1238,6 +3288,7 @@ local function open_ui()
 		return
 	end
 
+	state.foldmethod = vim.wo.foldmethod
 	-- "tab split" reuses the current buffer, "tabnew" would create an empty one.
 	vim.cmd("tab split")
 	state.tab = vim.api.nvim_get_current_tabpage()
@@ -1245,8 +3296,13 @@ local function open_ui()
 	state.left.win, state.merged.win = nil, nil
 	state.left.side, state.right.side, state.merged.side = nil, nil, nil
 	state.shown_file, state.conflict_view = nil, nil
+	state.is_text_mode = false
+	state.branches.tab, state.branches.selected_ids = "local", {}
+	state.commits.tab = "branch"
+	state.commit_limit = first_commit_limit
 	state.branch = get_current_branch()
 	state.commit = uncommitted
+	state.filters = {}
 
 	ensure_lists()
 	vim.api.nvim_set_current_win(state.files.win)
@@ -1254,13 +3310,31 @@ local function open_ui()
 	restore_sizes()
 end
 
-local function close_ui()
+-- Edited files that aren't in the buffer list would be easy to forget about, and
+-- the diff doesn't list the files it shows.
+local function list_unsaved_files()
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		if vim.bo[buf].modified and vim.bo[buf].buftype == "" then
+			vim.bo[buf].buflisted = true
+		end
+	end
+end
+
+-- Closes the view, wherever you are in it.
+function M.close_ui()
+	if not state.tab or not vim.api.nvim_tabpage_is_valid(state.tab) then
+		return
+	end
 	if #vim.api.nvim_list_tabpages() == 1 then
 		vim.notify("gitview: can't close the last tabpage", vim.log.levels.WARN)
 		return
 	end
+	list_unsaved_files()
+	stop_helpers()
 	local tab_number = vim.api.nvim_tabpage_get_number(state.tab)
-	vim.cmd("silent! tabnext #") -- go back to where we came from
+	if state.tab == vim.api.nvim_get_current_tabpage() then
+		vim.cmd("silent! tabnext #") -- go back to where we came from
+	end
 	vim.cmd("tabclose " .. tab_number)
 	state.tab = nil
 end
@@ -1310,7 +3384,7 @@ local function remove_leftovers()
 	end
 end
 
--- 7. Keeping the layout ------------------------------------------------------
+-- 9. Keeping the layout ------------------------------------------------------
 --
 -- Neovim can't forbid closing a window or opening a file in it, so we put
 -- things back right after it happened.
@@ -1422,7 +3496,7 @@ local function auto_refresh(event)
 	refresh()
 end
 
--- 8. Public API --------------------------------------------------------------
+-- 10. Public API -------------------------------------------------------------
 
 -- Opens the view, goes back to the list you were in, or closes the view from a list.
 function M.toggle_ui()
@@ -1433,16 +3507,75 @@ function M.toggle_ui()
 	elseif not get_current_list() and is_open(state.active_list.win) then
 		vim.api.nvim_set_current_win(state.active_list.win)
 	else
-		close_ui()
+		M.close_ui()
 	end
+end
+
+-- Opens the view with the history of the file you're in.
+function M.file_history()
+	local is_open_here = state.tab == vim.api.nvim_get_current_tabpage()
+	local name = vim.api.nvim_buf_get_name(0)
+	local is_file = name ~= "" and vim.bo.buftype == ""
+	local root = vim.fs.root(0, ".git")
+	local path = is_file and root and vim.fs.relpath(root, vim.fs.normalize(name)) or nil
+	if is_open_here and not path and state.shown_file then
+		path = state.shown_file.path -- you're in a list, or in a side of the diff that isn't a file
+	end
+	if not path then
+		vim.notify("gitview: this isn't a file in a git repository", vim.log.levels.WARN)
+		return
+	end
+
+	if state.tab and vim.api.nvim_tabpage_is_valid(state.tab) and not is_open_here then
+		if state.root == root then
+			vim.api.nvim_set_current_tabpage(state.tab)
+		else
+			M.close_ui() -- it shows another repository
+		end
+	end
+	if not state.tab or not vim.api.nvim_tabpage_is_valid(state.tab) then
+		open_ui()
+	end
+	set_filters(with_filter("file", path))
+	vim.api.nvim_set_current_win(state.commits.win)
 end
 
 function M.setup()
 	local group = vim.api.nvim_create_augroup("gitview", { clear = true })
+	vim.api.nvim_set_decoration_provider(namespace, {
+		-- For each window: returns whether to call on_line for its lines.
+		on_win = function(_, win)
+			return state.tab ~= nil and vim.iter(get_lists()):any(function(list)
+				return list.win == win and list.highlights ~= nil
+			end)
+		end,
+		on_line = function(_, win, _, row)
+			for _, list in ipairs(get_lists()) do
+				if list.win == win then
+					draw_highlights(list, row + 1)
+				end
+			end
+		end,
+	})
 	-- "default": your own colours for these groups win.
 	vim.api.nvim_set_hl(0, "GitviewSelected", { link = "Visual", default = true })
 	vim.api.nvim_set_hl(0, "GitviewActive", { link = "PmenuSel", default = true })
 	vim.api.nvim_set_hl(0, "GitviewTitle", { link = "Title", default = true })
+	-- 1 is for the main branch, the others take turns.
+	for i, group in ipairs({ "DiagnosticInfo", "DiagnosticOk", "DiagnosticWarn", "DiagnosticError", "DiagnosticHint" }) do
+		vim.api.nvim_set_hl(0, "GitviewGraph" .. i, { link = group, default = true })
+	end
+	vim.api.nvim_set_hl(0, "GitviewCurrentRef", { link = "DiagnosticOk", default = true })
+	vim.api.nvim_set_hl(0, "GitviewLocalRef", { link = "Function", default = true })
+	vim.api.nvim_set_hl(0, "GitviewRemoteRef", { link = "DiagnosticWarn", default = true })
+	vim.api.nvim_set_hl(0, "GitviewMergedRef", { link = "LineNr", default = true })
+	vim.api.nvim_set_hl(0, "GitviewTagRef", { link = "Comment", default = true })
+	vim.api.nvim_set_hl(0, "GitviewDimmed", { link = "NonText", default = true })
+	vim.api.nvim_set_hl(0, "GitviewFilter", { link = "WarningMsg", default = true })
+	vim.api.nvim_set_hl(0, "GitviewTab", { link = "TabLine", default = true })
+	vim.api.nvim_set_hl(0, "GitviewActiveTab", { link = "TabLineSel", default = true })
+	vim.api.nvim_set_hl(0, "GitviewNavMode", { link = "Comment", default = true })
+	vim.api.nvim_set_hl(0, "GitviewTextMode", { link = "IncSearch", default = true })
 
 	vim.api.nvim_create_autocmd({
 		"WinEnter", -- another list may be the active one now
@@ -1450,6 +3583,7 @@ function M.setup()
 	}, {
 		group = group,
 		callback = function()
+			update_panes() -- also when you leave our tabpage, to remove the keys
 			if state.tab ~= vim.api.nvim_get_current_tabpage() then
 				return
 			end

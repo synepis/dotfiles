@@ -178,8 +178,7 @@ vim.api.nvim_create_autocmd({ "WinLeave", "BufLeave" }, {
 local default_guicursor = vim.o.guicursor
 vim.api.nvim_create_autocmd("TermEnter", {
 	callback = function()
-		vim.o.guicursor =
-			"n-v-c-sm:block,i-ci-ve:ver25-blinkwait300-blinkoff200-blinkon250-Cursor/lCursor,r-cr-o:hor20"
+		vim.o.guicursor = "n-v-c-sm:block,i-ci-ve:ver25-blinkwait300-blinkoff200-blinkon250-Cursor/lCursor,r-cr-o:hor20"
 	end,
 })
 vim.api.nvim_create_autocmd("TermLeave", {
@@ -227,14 +226,14 @@ local function set_markdown_heading_colors()
 	end
 end
 
-set_markdown_heading_colors()
--- re-apply after any :colorscheme change, which clears custom highlights
-vim.api.nvim_create_autocmd("ColorScheme", { callback = set_markdown_heading_colors })
-
-require("render-markdown").setup({
-	render_modes = true,
-	heading = { position = "inline", border = true },
-})
+-- set_markdown_heading_colors()
+-- -- re-apply after any :colorscheme change, which clears custom highlights
+-- vim.api.nvim_create_autocmd("ColorScheme", { callback = set_markdown_heading_colors })
+--
+-- require("render-markdown").setup({
+-- 	render_modes = true,
+-- 	heading = { position = "inline", border = true },
+-- })
 
 -- [[ Treesitter ]] --
 local treesitter = require("nvim-treesitter")
@@ -729,6 +728,7 @@ local custom_plugins = {
 	gitview = function(gitview)
 		gitview.setup({ keymap = false })
 		map("n", "<leader>gg", gitview.toggle_ui, { desc = "[G]it View" })
+		map("n", "<leader>gh", gitview.file_history, { desc = "[G]it File [H]istory" })
 	end,
 }
 
