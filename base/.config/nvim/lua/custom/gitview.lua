@@ -16,6 +16,11 @@ local max_pause_ms = 8
 -- than this.
 local max_automatic_limit = 10000
 
+-- If <Space> is your leader, Neovim waits for 'timeoutlen' after it, to see if you're typing
+-- a longer mapping. With true it doesn't, so <Space> works right away in the lists. But
+-- then your <leader> mappings don't work there, only in the rest of Neovim.
+local is_space_instant = true
+
 -- Commits that are on one of these are never shown as part of another branch, and the
 -- graph keeps its first lane for them.
 local main_branches = { "main", "master" }
@@ -93,6 +98,9 @@ local state = {
 	active_list = nil, -- the list you were in last
 	is_text_mode = false, -- see "Modes"
 	commit_draft = nil, -- a commit message you didn't use yet
+	-- True while the diff is being replaced. Neovim can ask you something halfway, and then
+	-- a refresh or restore_layout() shouldn't come in between.
+	is_changing_windows = false,
 	running = nil, -- the git command that's running now, see run_in_background()
 	pane_keys = nil, -- { buf = ..., replaced = {...} }, see update_pane_keys()
 	branch = nil, -- whose commits are listed, nil if there are no branches yet
@@ -197,14 +205,13 @@ local function start_git(args, stdin)
 	end
 end
 
--- Runs git in the repository and returns its output, or nil if it failed.
-local function git(args, stdin)
-	return start_git(args, stdin)()
-end
-
--- Starting git takes a few milliseconds, and more if Neovim uses a lot of memory. That's
--- noticeable when you scroll through commits, so for those we keep two git processes
--- running and send them questions: command -> { process, root, chunks }.
+-- Neovim has to copy a list of all its memory to start a program. With tens of thousands
+-- of commits loaded that takes up to 30 ms on some computers, and you'd notice it on every
+-- key. So we start a few small programs once, keep them running and send them questions:
+--   "sh"                   runs other git commands. It's tiny, so for a shell that's fast.
+--   "git cat-file"         returns the contents of files
+--   "git diff-tree"        returns which files a commit changed
+-- Each is name -> { process, root, chunks }.
 local helpers = {}
 
 local function stop_helpers()
@@ -214,14 +221,16 @@ local function stop_helpers()
 	helpers = {}
 end
 
--- Asks git something about commits, one question per line. args is a git command that
--- reads from stdin. Returns the output, or nil if that didn't work.
-local function ask_git(args, questions)
-	local name = args[1]
+-- Sends text to a helper and waits for the answer. A program doesn't tell when its answer
+-- is complete, so the text has to end with something that makes it print end_pattern.
+-- Returns the output before that, and what the pattern captured. Or nil if it failed.
+local function ask(name, command, text, end_pattern)
 	local helper = helpers[name]
 	if not helper or helper.root ~= state.root or helper.process:is_closing() then
-		helper = { root = state.root, chunks = {} }
-		local command = vim.list_extend({ "git", "--no-optional-locks" }, args)
+		if helper then
+			helper.process:kill("sigterm")
+		end
+		helper = { root = state.root }
 		helper.process = vim.system(command, {
 			cwd = state.root,
 			stdin = true,
@@ -229,33 +238,64 @@ local function ask_git(args, questions)
 				table.insert(helper.chunks, chunk)
 			end,
 		})
-		if helpers[name] then
-			helpers[name].process:kill("sigterm")
-		end
 		helpers[name] = helper
 	end
 
-	-- Git doesn't tell when an answer is complete. So end with a nonsense question: both
-	-- commands repeat that, and then we know that they're done.
-	local last = "gitview_end"
 	helper.chunks = {}
-	helper.process:write(table.concat(questions, "\n") .. "\n" .. last .. "\n")
-	local output
-	vim.wait(3000, function()
-		local count = #helper.chunks
-		local tail = (helper.chunks[count - 1] or ""):sub(-30) .. (helper.chunks[count] or "")
-		if tail:sub(-30):find(last .. "[ a-z]*\n$") then
-			output = table.concat(helper.chunks)
+	helper.process:write(text)
+	local first, last, captured
+	-- 1 minute: a very large repository can take a while. <C-c> stops waiting.
+	vim.wait(60000, function()
+		-- The end can be spread over several chunks.
+		local tail, i = "", #helper.chunks
+		while i > 0 and #tail < 40 do
+			tail = helper.chunks[i] .. tail
+			i = i - 1
 		end
-		return output ~= nil or helper.process:is_closing()
+		first, last, captured = tail:sub(-40):find(end_pattern)
+		return first ~= nil or helper.process:is_closing()
 	end, 1, true)
-	if not output then
+	if not first then
+		-- It may still answer later, and then we'd mistake that for the next answer.
 		helper.process:kill("sigterm")
 		helpers[name] = nil
-		vim.notify("gitview: no answer from git " .. name, vim.log.levels.ERROR)
+		vim.notify(("gitview: no answer from %s"):format(name), vim.log.levels.ERROR)
 		return nil
 	end
-	return (output:gsub(last .. "[ a-z]*\n$", ""))
+	local output = table.concat(helper.chunks)
+	return output:sub(1, #output - (last - first + 1)), captured
+end
+
+-- Asks git something about commits, one question per line. args is a git command that
+-- reads from stdin. Returns the output, or nil if that didn't work.
+local function ask_git(args, questions)
+	local command = vim.list_extend({ "git", "--no-optional-locks" }, args)
+	-- Ends with a nonsense question: both commands repeat that.
+	local text = table.concat(questions, "\n") .. "\ngitview_end\n"
+	return (ask("git " .. args[1], command, text, "gitview_end[ a-z]*\n$"))
+end
+
+-- Runs git in the repository and returns its output, or nil if it failed. stdin is
+-- optional.
+local function git(args, stdin)
+	if stdin or running_task then
+		return start_git(args, stdin)() -- in the background nobody notices the start
+	end
+
+	local words = { "git", "--literal-pathspecs", "--no-optional-locks" }
+	for _, arg in ipairs(args) do
+		-- In single quotes nothing is special to a shell, except the quote itself.
+		table.insert(words, "'" .. arg:gsub("'", "'\\''") .. "'")
+	end
+	-- The shell keeps the errors in a variable. If git fails, we get those too.
+	local script = '{ errors=$(%s 2>&1 >&3 </dev/null); } 3>&1; code=$?; [ $code = 0 ] || printf %%s "$errors"; '
+	local text = script:format(table.concat(words, " ")) .. 'printf "\\ngitview_end %s\\n" $code\n'
+	local output, code = ask("sh", { "sh" }, text, "\ngitview_end (%d+)\n$")
+	if output and code ~= "0" then
+		vim.notify("gitview: " .. vim.trim(output), vim.log.levels.ERROR)
+		return nil
+	end
+	return output
 end
 
 -- Identifies a file across refreshes.
@@ -379,10 +419,8 @@ local function get_two_texts(first_version, second_version)
 	if texts then
 		return texts[first_version] or "", texts[second_version] or ""
 	end
-	local get_first = first_version and start_git({ "cat-file", "blob", first_version })
-	local get_second = second_version and start_git({ "cat-file", "blob", second_version })
-	local first = not get_first and "" or get_first()
-	local second = not get_second and "" or get_second()
+	local first = not first_version and "" or get_text(first_version)
+	local second = not second_version and "" or get_text(second_version)
 	return first, second
 end
 
@@ -854,10 +892,10 @@ end
 -- Runs a function without autocommands. Other plugins shouldn't do anything for a diff
 -- that's only a preview: with several of them, that takes longer than the diff itself.
 local function without_autocommands(action)
-	local old = vim.o.eventignore
-	vim.o.eventignore = "all"
+	local old, was_changing = vim.o.eventignore, state.is_changing_windows
+	vim.o.eventignore, state.is_changing_windows = "all", true
 	local ok, result = pcall(action)
-	vim.o.eventignore = old
+	vim.o.eventignore, state.is_changing_windows = old, was_changing
 	if not ok then
 		error(result, 0)
 	end
@@ -2291,7 +2329,9 @@ local function toggle_staged()
 	local neighbour = list.items[line + 1] or list.items[line - 1]
 	refresh_list(list)
 	select_item(list, neighbour and neighbour.id or get_file_id(file.path, not file.staged))
-	show_selected(list)
+	-- Like when you move there yourself. So the lists change right away, and if you stage
+	-- several files in a row you don't have to wait for the diffs in between.
+	preview_selected(list)
 end
 
 -- 4. Staging parts of a file -------------------------------------------------
@@ -2550,6 +2590,19 @@ local function run_git(args)
 	end
 end
 
+-- Reloads open files that were changed outside Neovim. If one is gone, like after you've
+-- switched to a branch without it, Neovim would show a warning and wait for a second so
+-- you can read it. This leaves out that warning, you can see it in the list of files.
+local function reload_changed_files()
+	local autocommand = vim.api.nvim_create_autocmd("FileChangedShell", {
+		callback = function()
+			vim.v.fcs_choice = vim.v.fcs_reason == "deleted" and "" or "ask" -- "ask": as usual
+		end,
+	})
+	vim.cmd("checktime")
+	vim.api.nvim_del_autocmd(autocommand)
+end
+
 -- Opens a popup in the middle of the screen. Returns its window.
 local function open_popup(buf, width, height, title, footer)
 	vim.bo[buf].bufhidden = "wipe"
@@ -2593,8 +2646,13 @@ local function get_git_file(name)
 end
 
 -- After git has changed your files: updates the lists and the buffers of those files.
-local function refresh_files()
-	refresh()
+-- only_files is true if the branches and commits are already up to date.
+local function refresh_files(only_files)
+	if only_files then
+		refresh_after_staging()
+	else
+		refresh()
+	end
 	-- Files that are gone now, but were loaded for a preview. Neovim would warn you
 	-- about each of them. If you opened it yourself, it should.
 	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -2605,7 +2663,7 @@ local function refresh_files()
 			vim.api.nvim_buf_delete(buf, {})
 		end
 	end
-	vim.cmd("checktime")
+	reload_changed_files()
 end
 
 -- Runs a git command that may take a while, without blocking Neovim. Not with git(), for
@@ -2613,7 +2671,7 @@ end
 --   list, label   shown in the title of that list while it's running
 --   stdin         optional
 --   message       what to tell you afterwards, otherwise the last line of git's output
---   on_success    optional, runs before everything is refreshed
+--   on_success    optional. Returns true if it has refreshed the branches and commits
 --   on_failure    optional, gets the error. Returns true if you don't have to see that.
 local function run_in_background(args, options)
 	if state.running then
@@ -2637,11 +2695,9 @@ local function run_in_background(args, options)
 			local is_visible = state.tab == vim.api.nvim_get_current_tabpage()
 			-- Which of the two has the reason depends on the command.
 			local output = vim.trim(result.stderr .. "\n" .. result.stdout)
-			if result.code == 0 and options.on_success and is_visible then
-				options.on_success()
-			end
+			local is_refreshed = result.code == 0 and is_visible and options.on_success and options.on_success()
 			if is_visible then
-				refresh_files() -- in another tabpage it happens when you come back
+				refresh_files(is_refreshed) -- in another tabpage it happens when you come back
 			end
 			if result.code == 0 then
 				local last_line = vim.trim(output:match("[^\n]*$"))
@@ -2863,19 +2919,23 @@ local function warn_unsaved_buffers()
 	return false
 end
 
--- Selects the branch you're on, also if the remote branches are shown now.
+-- Selects the branch you're on, also if the remote branches are shown now. Returns true:
+-- after this the branches and commits don't need a refresh.
 local function select_current_branch()
 	local list = state.branches
 	list.tab = "local"
 	list.render()
-	local current = get_current_branch()
-	if not current or not select_item(list, current.id) then
-		select_closest(list, false)
+	select_closest(list, false)
+	for _, branch in pairs(list.items) do
+		if branch.is_current then
+			select_item(list, branch.id)
+		end
 	end
 	state.branch = get_selected(list)
 	scroll_to_top(list)
 	render_from_top(state.commits)
 	state.commit = get_selected(state.commits) or no_commit
+	return true
 end
 
 local function switch_branch()
@@ -3375,8 +3435,8 @@ local function update_keys(list)
 				pcall(vim.keymap.del, "n", key, { buffer = list.buf })
 			else
 				-- nowait: don't wait for longer mappings that start with the same key.
-				-- Except for <Space>, that may be your leader.
-				local options = { buffer = list.buf, desc = entry.desc, nowait = key ~= "<Space>" }
+				local options = { buffer = list.buf, desc = entry.desc }
+				options.nowait = key ~= "<Space>" or is_space_instant
 				vim.keymap.set("n", key, entry.run, options)
 			end
 		end
@@ -3715,7 +3775,7 @@ end
 
 local function restore_layout()
 	local in_our_tab = state.tab == vim.api.nvim_get_current_tabpage()
-	if not in_our_tab or vim.fn.getcmdwintype() ~= "" then
+	if not in_our_tab or state.is_changing_windows or vim.fn.getcmdwintype() ~= "" then
 		return
 	end
 
@@ -3757,12 +3817,12 @@ end
 -- Runs when something may have changed behind our back.
 local function auto_refresh(event)
 	local in_our_tab = state.tab == vim.api.nvim_get_current_tabpage()
-	if not in_our_tab or vim.fn.getcmdwintype() ~= "" then
+	if not in_our_tab or state.is_changing_windows or vim.fn.getcmdwintype() ~= "" then
 		return
 	end
 	restore_layout() -- a window may have been closed from another tabpage
 	if event ~= "BufWritePost" then
-		vim.cmd("checktime") -- reload files that were changed outside Neovim
+		reload_changed_files()
 	end
 
 	refresh()
