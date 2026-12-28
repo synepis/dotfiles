@@ -86,9 +86,10 @@ local state = {
 		loads = {},
 	},
 	--   selected_ids  tab -> what to select when you go back to it
-	-- Its remote_status is the "↑2 ↓1", see update_remote_status().
+	-- distances has the "↑2 ↓1", see get_distances().
 	branches = {
 		name = "branches",
+		distances = {},
 		items = {},
 		last_line = 1,
 		tabs = { "local", "remote" },
@@ -413,7 +414,7 @@ local function get_branches(tab)
 		"--list",
 		"--no-color",
 		"--sort=-committerdate",
-		"--format=%(HEAD)%(refname)", -- "*refs/heads/main"
+		"--format=%(HEAD)%(refname)%00%(objectname)%00%(upstream)", -- "*refs/heads/main", ...
 	}
 	if tab == "remote" then
 		table.insert(args, "--remotes")
@@ -422,14 +423,15 @@ local function get_branches(tab)
 	end
 	local branches = {}
 	for line in vim.gsplit(git(args) or "", "\n", { trimempty = true }) do
-		local id = line:sub(2)
+		local id, hash, upstream = line:match("^.?(%Z*)%z?(%Z*)%z?(.*)$")
 		local name = id:match("^refs/heads/(.*)") or id:match("^refs/remotes/(.*)")
 		if not name then
 			-- You're not on a branch, then git says "(HEAD detached at a1b2c3d)".
 			id, name = "HEAD", id
 		end
 		if line ~= "" then
-			table.insert(branches, { id = id, name = name, is_current = line:sub(1, 1) == "*" })
+			local is_current = line:sub(1, 1) == "*"
+			table.insert(branches, { id = id, name = name, is_current = is_current, hash = hash, upstream = upstream })
 		end
 	end
 	return branches
@@ -1125,12 +1127,13 @@ end
 -- { title = "Staged", rows = {...} }. A row is { text = "M a.lua", item = file }, without
 -- an item it can't be selected. A row can have highlights: "0,3,Title;4,9,Comment;" means
 -- columns 0 to 2 and 4 to 8. With many commits, text takes a lot less memory than tables.
+-- Its right_text is shown at the right edge of the window, over a text that's too long.
 -- A section can also have notes, lines of text above the rows that can't be selected. We add to each section:
 --   first_line   where it starts, that's its title except for the first section
 --   total        how many items it has, "100+" if there may be more
 -- The first title isn't in the buffer: update_titles() shows it above the window.
 local function build_lines(sections)
-	local lines, items, title_lines, note_lines, highlights = {}, {}, {}, {}, {}
+	local lines, items, title_lines, note_lines, highlights, right_texts = {}, {}, {}, {}, {}, {}
 	for i, section in ipairs(sections) do
 		if i > 1 then
 			table.insert(lines, "")
@@ -1152,6 +1155,7 @@ local function build_lines(sections)
 				row.item.position = count
 			end
 			highlights[#lines] = row.highlights
+			right_texts[#lines] = row.right_text
 			pause()
 		end
 		section.total = count .. (section.is_partial and "+" or "")
@@ -1161,6 +1165,7 @@ local function build_lines(sections)
 		items = items,
 		sections = sections,
 		highlights = highlights,
+		right_texts = right_texts,
 		title_lines = title_lines,
 		note_lines = note_lines,
 	}
@@ -1168,7 +1173,8 @@ end
 
 -- Puts what build_lines() returned in the buffer of a list.
 local function fill_list(list, content)
-	list.items, list.sections, list.highlights = content.items, content.sections, content.highlights
+	list.items, list.sections = content.items, content.sections
+	list.highlights, list.right_texts = content.highlights, content.right_texts
 	vim.bo[list.buf].modifiable = true
 	vim.api.nvim_buf_clear_namespace(list.buf, namespace, 0, -1)
 	vim.api.nvim_buf_set_lines(list.buf, 0, -1, false, content.lines)
@@ -1200,6 +1206,13 @@ local function draw_highlights(list, line)
 			end_col = last_col + 2,
 			hl_group = group,
 			ephemeral = true, -- only for this time
+		})
+	end
+	if (list.right_texts[line] or "") ~= "" then
+		vim.api.nvim_buf_set_extmark(list.buf, namespace, line - 1, 0, {
+			virt_text = { { " " .. list.right_texts[line] .. " ", "GitviewFilter" } },
+			virt_text_pos = "right_align",
+			ephemeral = true,
 		})
 	end
 end
@@ -1712,6 +1725,45 @@ function state.commits.render()
 	end)
 end
 
+-- Returns how far branches are from the one they follow on the remote: id -> "↑2 ↓1" if a
+-- branch has 2 commits to push and 1 to pull, as of your last fetch.
+--
+-- To count those, git has to walk through the history, and that's slow for a branch that's
+-- far behind. But the answer only depends on two commits, the last one of both branches. So
+-- it's remembered for those two, and only counted again if one of them is different. That's
+-- after a commit, push, pull or fetch, but not when you switch to another branch.
+local function get_distances(branches)
+	local list = state.branches
+	local args = { "for-each-ref", "--format=%(objectname) %(refname)" }
+	for _, branch in ipairs(branches) do
+		if branch.upstream ~= "" then
+			table.insert(args, branch.upstream)
+		end
+	end
+	local upstream_hashes = {}
+	if #args > 2 then
+		for hash, id in (git(args) or ""):gmatch("(%x+) ([^\n]+)") do
+			upstream_hashes[id] = hash
+		end
+	end
+
+	list.uncounted = {} -- for count_distances()
+	for _, branch in ipairs(branches) do
+		local hash = upstream_hashes[branch.upstream]
+		local key = branch.hash .. " " .. (hash or "")
+		if branch.upstream == "" then
+			list.distances[branch.id] = nil
+		elseif not hash then
+			list.distances[branch.id] = "gone" -- deleted on the remote
+		elseif list.distances[key] then
+			list.distances[branch.id] = list.distances[key]
+		else
+			list.uncounted[branch.id] = key -- until then the old text stays
+		end
+	end
+	return list.distances
+end
+
 function state.branches.render()
 	local list = state.branches
 	local branches = get_branches(list.tab)
@@ -1719,6 +1771,7 @@ function state.branches.render()
 		list.tab = "local" -- nothing to show there
 		branches = get_branches(list.tab)
 	end
+	local distances = list.tab == "local" and get_distances(branches) or {}
 
 	local rows = {}
 	local stash_count = list.tab == "local" and #get_stashes() or 0
@@ -1726,14 +1779,11 @@ function state.branches.render()
 		table.insert(rows, { text = ("  Stashes (%d)"):format(stash_count), item = stashes })
 	end
 	for _, branch in ipairs(branches) do
-		local row = { text = (branch.is_current and "* " or "  ") .. branch.name, item = branch }
-		local status = list.remote_status
-		if status and status.branch_id == branch.id and status.text ~= "" then
-			local name_end = #row.text + 1
-			row.text = row.text .. " " .. status.text
-			row.highlights = ("%d,%d,GitviewFilter;"):format(name_end, #row.text)
-		end
-		table.insert(rows, row)
+		table.insert(rows, {
+			text = (branch.is_current and "* " or "  ") .. branch.name,
+			item = branch,
+			right_text = distances[branch.id],
+		})
 	end
 	set_list(list, { { title = "Branches", rows = rows } })
 end
@@ -2143,35 +2193,33 @@ local function reload_changed_files()
 	vim.api.nvim_del_autocmd(autocommand)
 end
 
--- Finds out how far the branch you're on is from the one it follows on the remote, and
--- shows that: "↑2 ↓1" means it has 2 commits to push and 1 to pull. As of your last fetch.
--- Git has to walk through the history for this. That's slow for a branch that's far
--- behind, so it's in the background, and only for this one branch.
-local function update_remote_status()
+-- Counts what get_distances() didn't know yet, in the background.
+local function count_distances()
 	local list = state.branches
-	local refs = state.commits.shown and state.commits.shown.description.refs
-	if not refs or (list.remote_status and list.remote_status.refs == refs) then
-		return -- no branch has changed, so this hasn't either
+	local uncounted = list.uncounted or {}
+	if not next(uncounted) or list.is_counting then
+		return
 	end
-
-	-- Until we know the new text the old one stays, that's calmer.
-	local old = list.remote_status or {}
-	local status = { refs = refs, branch_id = old.branch_id, text = old.text }
-	list.remote_status = status
-	cancel_task(list.remote_status_task)
-	local branch_id = refs:match("%*%x+ (refs/heads/[^\n]+)")
-	if not branch_id then
-		return -- you're not on a branch
-	end
-	list.remote_status_task = start_task(function()
-		local output = git({ "for-each-ref", "--format=%(upstream:track,nobracket)", branch_id }) or ""
-		-- "ahead 2, behind 1", or "gone" if it was deleted there.
-		status.branch_id = branch_id
-		status.text = vim.trim(output):gsub("ahead ", "↑"):gsub("behind ", "↓"):gsub(",", "")
-		local is_changed = status.text ~= (old.branch_id == branch_id and old.text or "")
-		if is_changed and is_open(list.win) then
-			refresh_list(list)
+	list.is_counting = true
+	start_task(function()
+		local args = { "for-each-ref", "--format=%(refname) %(upstream:track,nobracket)" }
+		local output = git(vim.list_extend(args, vim.tbl_keys(uncounted))) or ""
+		for _, key in pairs(uncounted) do
+			list.distances[key] = "" -- if it fails, don't keep trying
 		end
+		for id, text in output:gmatch("(%S+) ([^\n]*)") do
+			-- "ahead 2, behind 1"
+			text = text:gsub("ahead ", "↑"):gsub("behind ", "↓"):gsub(",", "")
+			list.distances[uncounted[id]] = text
+		end
+		list.is_counting = false
+		-- Not in this task: it could pause halfway, and you may have moved by then.
+		vim.schedule(function()
+			if is_open(list.win) then
+				refresh_list(list)
+				count_distances() -- a branch may have changed in the meantime
+			end
+		end)
 	end)
 end
 
@@ -2215,7 +2263,7 @@ local function refresh(options)
 	if is_other_commit then
 		select_filtered_file()
 	end
-	update_remote_status()
+	count_distances()
 
 	-- Shows the lists already: reloading a large file can take a while, because your other
 	-- plugins look at it again. And only then the diff, a conflict view depends on what's in
