@@ -93,7 +93,7 @@ local state = {
 	active_list = nil, -- the list you were in last
 	is_text_mode = false, -- see "Modes"
 	commit_draft = nil, -- a commit message you didn't use yet
-	is_committing = false,
+	running = nil, -- the git command that's running now, see run_in_background()
 	pane_keys = nil, -- { buf = ..., replaced = {...} }, see update_pane_keys()
 	branch = nil, -- whose commits are listed, nil if there are no branches yet
 	commit = nil, -- whose files are listed, can be uncommitted or no_commit
@@ -268,19 +268,39 @@ end
 -- Renamed and copied files also have an old_path.
 -- Files with conflicts have conflicted = true. If one side deleted or renamed the
 -- file, there's nothing to compare: then they have is_unmergeable = true too.
+-- Staged files also have head_hash and staged_hash, unstaged ones only staged_hash: the
+-- names git gave to the contents of those versions, for get_text().
 local function get_files()
 	local unstaged, staged, conflicts = {}, {}, {}
-	local output = git({ "status", "--porcelain", "-z", "--untracked-files=all" })
+	local output = git({ "status", "--porcelain=v2", "-z", "--untracked-files=all" })
 	local entries = vim.split(output or "", "\0", { trimempty = true })
+	entries = vim.tbl_filter(function(entry)
+		return not vim.startswith(entry, "# ") -- extra information, depends on your git config
+	end, entries)
 
 	local i = 1
 	while i <= #entries do
-		-- Each entry is "XY path": X is the staged status, Y the unstaged one.
-		local x, y, path = entries[i]:match("^(.)(.) (.*)$")
-		-- Renames and copies are followed by an extra entry: the old path.
+		-- The kind of entry: "1" changed, "2" renamed or copied, "u" conflict, "?" untracked.
+		-- In XY, X is the staged status and Y the unstaged one, or "." for no change:
+		--   1 XY <submodule> <3 modes> <hash in HEAD> <staged hash> <path>
+		--   2 the same, but with "R100" before the path. The next entry is the old path.
+		--   u XY <submodule> <4 modes> <3 hashes> <path>
+		--   ? <path>
+		local kind, rest = entries[i]:match("^(.) (.*)$")
+		local x, y, path, head_hash, staged_hash
+		if kind == "?" then
+			x, y, path = " ", "?", rest
+		elseif kind == "u" then
+			x, y, path = rest:match("^(.)(.)" .. (" %S+"):rep(8) .. " (.*)$")
+		else
+			local score = kind == "2" and " %S+" or ""
+			x, y, head_hash, staged_hash, path =
+				rest:match("^(.)(.)" .. (" %S+"):rep(4) .. " (%x+) (%x+)" .. score .. " (.*)$")
+			x, y = x:gsub("%.", " "), y:gsub("%.", " ")
+		end
 		local staged_rename, unstaged_rename = x:match("[RC]"), y:match("[RC]")
 		local old_path = nil
-		if staged_rename or unstaged_rename then
+		if kind == "2" then
 			i = i + 1
 			old_path = entries[i]
 		end
@@ -295,13 +315,13 @@ local function get_files()
 				is_unmergeable = x .. y ~= "UU" and x .. y ~= "AA",
 			})
 		elseif x ~= " " and x ~= "?" then
-			local file = { status = x, path = path, staged = true }
+			local file = { status = x, path = path, staged = true, head_hash = head_hash, staged_hash = staged_hash }
 			file.id = get_file_id(path, true)
 			file.old_path = staged_rename and old_path
 			table.insert(staged, file)
 		end
 		if not conflicted and y ~= " " then
-			local file = { status = y, path = path, staged = false }
+			local file = { status = y, path = path, staged = false, staged_hash = staged_hash }
 			file.id = get_file_id(path, false)
 			file.old_path = unstaged_rename and old_path
 			table.insert(unstaged, file)
@@ -314,10 +334,8 @@ end
 
 -- Returns the exact contents of one version of a file, or nil if git failed.
 -- "HEAD:path" is the last commit, ":0:path" is the staged version, and
--- "a1b2c3d^:path" is the version before commit a1b2c3d.
-local function get_text(version)
-	return git({ "cat-file", "blob", version })
-end
+-- "a1b2c3d^:path" is the version before commit a1b2c3d. A full hash works too.
+local get_text
 
 -- The same for files in commits: returns a table, version -> text. Returns nil if you'll
 -- have to use get_text() instead. versions can have holes.
@@ -325,7 +343,8 @@ local function get_commit_texts(versions)
 	local questions = {}
 	for _, version in pairs(versions) do
 		-- Not for the staged version or HEAD. Those change, and git may not notice.
-		if not version:match("^%x+%^?:") or version:find("\n") then
+		local is_hash = version:match("^%x+$") and #version >= 40
+		if not (is_hash or version:match("^%x+%^?:")) or version:find("\n") then
 			return nil
 		end
 		table.insert(questions, version)
@@ -346,6 +365,11 @@ local function get_commit_texts(versions)
 		position = header_end + tonumber(size) + 2
 	end
 	return texts
+end
+
+function get_text(version)
+	local texts = get_commit_texts({ version })
+	return texts and texts[version] or git({ "cat-file", "blob", version })
 end
 
 -- The same for two versions at once, which is faster than one after the other. A version
@@ -1028,6 +1052,13 @@ local function show_message(file, message)
 end
 
 -- Staged version on the left, working file on the right.
+-- Returns what to ask get_text() for the staged version of a file. By hash if we can,
+-- that doesn't need a new git process.
+local function get_staged_version(file)
+	local has_hash = file.staged_hash and not file.staged_hash:match("^0+$")
+	return has_hash and file.staged_hash or ":0:" .. (file.old_path or file.path)
+end
+
 local function open_unstaged_diff(file)
 	local full_path = vim.fs.joinpath(state.root, file.path)
 	if vim.fn.isdirectory(full_path) == 1 then
@@ -1037,7 +1068,7 @@ local function open_unstaged_diff(file)
 
 	-- An untracked file has no staged version, so compare it with nothing.
 	local old_path = file.old_path or file.path
-	local staged_text = file.status == "?" and "" or get_text(":0:" .. old_path)
+	local staged_text = file.status == "?" and "" or get_text(get_staged_version(file))
 	if not staged_text then
 		show_message(file, "Git couldn't read this file")
 		return
@@ -1058,13 +1089,13 @@ local function open_unstaged_diff(file)
 	end
 end
 
--- Compares two versions that are both stored in git.
+-- Compares two versions that are both stored in git, see get_text().
 local function open_stored_diff(file, old_version, old_label, new_version, new_label)
 	local old_path = file.old_path or file.path
 	-- A new file has no old version, a deleted one has no new version.
 	local old_text, new_text = get_two_texts(
-		not file.status:match("[A?]") and old_version .. ":" .. old_path or nil,
-		file.status ~= "D" and new_version .. ":" .. file.path or nil
+		not file.status:match("[A?]") and old_version or nil,
+		file.status ~= "D" and new_version or nil
 	)
 	if not old_text or not new_text then
 		show_message(file, "Git couldn't read this file")
@@ -1087,11 +1118,12 @@ local function show_file(file)
 	if file.commit_id then
 		local id = file.commit_id
 		local label = file.is_stashed and "stash" or id
-		open_stored_diff(file, id .. "^", "before " .. label, id, label)
+		local old_version = id .. "^:" .. (file.old_path or file.path)
+		open_stored_diff(file, old_version, "before " .. label, id .. ":" .. file.path, label)
 	elseif file.conflicted then
 		open_conflict(file)
 	elseif file.staged then
-		open_stored_diff(file, "HEAD", "HEAD", ":0", "staged")
+		open_stored_diff(file, file.head_hash, "HEAD", file.staged_hash, "staged")
 	else
 		open_unstaged_diff(file)
 	end
@@ -1823,6 +1855,8 @@ local function update_titles(list)
 	end
 	if is_loading(list) then
 		suffix = suffix .. " loading… "
+	elseif state.running and state.running.list == list then
+		suffix = suffix .. " " .. state.running.label .. " "
 	end
 	if list == state.commits and state.branch ~= stashes and next(state.filters) then
 		suffix = suffix .. (" %%#GitviewFilter#▼%d%%#Normal# "):format(vim.tbl_count(state.filters))
@@ -2177,8 +2211,8 @@ local function refresh_lists()
 	end
 end
 
-local function refresh()
-	refresh_lists()
+-- Shows the new version of the selected file, after the lists were refreshed.
+local function refresh_diff()
 	if get_current_list() then
 		show_selected_file()
 		return
@@ -2189,6 +2223,18 @@ local function refresh()
 	if shown and is_diff_intact() and select_item(state.files, shown.id) then
 		show_selected_file()
 	end
+end
+
+local function refresh()
+	refresh_lists()
+	refresh_diff()
+end
+
+-- After staging something only the files can be different. Each git command we don't need
+-- to run makes it feel faster.
+local function refresh_after_staging()
+	refresh_list(state.files)
+	refresh_diff()
 end
 
 local function has_unsaved_changes(file)
@@ -2243,7 +2289,7 @@ local function toggle_staged()
 
 	-- Move on to a neighbour in the same list, or follow the file if it was the last.
 	local neighbour = list.items[line + 1] or list.items[line - 1]
-	refresh_lists()
+	refresh_list(list)
 	select_item(list, neighbour and neighbour.id or get_file_id(file.path, not file.staged))
 	show_selected(list)
 end
@@ -2270,7 +2316,7 @@ local function save_index_buffer(buf)
 	if (hash and get_text(hash) or "") ~= side.text then
 		vim.notify("gitview: the staged version changed in the meantime, please try again", vim.log.levels.WARN)
 		side.text = nil -- makes sure it's shown again
-		show_file(state.shown_file)
+		refresh_after_staging()
 		return
 	end
 
@@ -2302,7 +2348,7 @@ local function save_index_buffer(buf)
 
 	if text then
 		side.text = text -- it's already on screen, so a refresh can leave it alone
-		refresh()
+		refresh_after_staging()
 	end
 end
 
@@ -2562,31 +2608,65 @@ local function refresh_files()
 	vim.cmd("checktime")
 end
 
--- Runs "git commit" in the background, because your hooks can take a while.
-local function run_commit(args, message)
-	if state.is_committing then
-		warn("still busy with the previous commit")
+-- Runs a git command that may take a while, without blocking Neovim. Not with git(), for
+-- the same reason as in run_git(). options has:
+--   list, label   shown in the title of that list while it's running
+--   stdin         optional
+--   message       what to tell you afterwards, otherwise the last line of git's output
+--   on_success    optional, runs before everything is refreshed
+--   on_failure    optional, gets the error. Returns true if you don't have to see that.
+local function run_in_background(args, options)
+	if state.running then
+		warn("git is still busy: " .. state.running.label)
 		return
 	end
-	state.is_committing = true
-	-- Not with git(), for the same reason as in run_git(): your hooks run git too.
-	local command = vim.list_extend({ "git", "commit", "--file=-" }, args)
-	vim.system(command, { cwd = state.root, stdin = message }, function(result)
+	state.running = options
+	highlight_selected(options.list)
+
+	local command = vim.list_extend({ "git" }, args)
+	vim.system(command, {
+		cwd = state.root,
+		stdin = options.stdin,
+		-- Git can't ask you for a password here. detach takes away its terminal, otherwise
+		-- ssh would draw its question right through Neovim.
+		detach = true,
+		env = { GIT_TERMINAL_PROMPT = "0", LC_ALL = "C.UTF-8" },
+	}, function(result)
 		vim.schedule(function()
-			state.is_committing = false
-			if result.code == 0 then
-				state.commit_draft = nil
-				vim.notify("gitview: " .. vim.split(result.stdout, "\n")[1])
-			else
-				-- "Nothing to commit" is in stdout, most other problems are in stderr.
-				local reason = vim.trim(result.stderr .. "\n" .. result.stdout)
-				vim.notify("gitview: not committed. " .. reason, vim.log.levels.ERROR)
+			state.running = nil
+			local is_visible = state.tab == vim.api.nvim_get_current_tabpage()
+			-- Which of the two has the reason depends on the command.
+			local output = vim.trim(result.stderr .. "\n" .. result.stdout)
+			if result.code == 0 and options.on_success and is_visible then
+				options.on_success()
 			end
-			if state.tab == vim.api.nvim_get_current_tabpage() then
-				refresh() -- in another tabpage it happens when you come back
+			if is_visible then
+				refresh_files() -- in another tabpage it happens when you come back
+			end
+			if result.code == 0 then
+				local last_line = vim.trim(output:match("[^\n]*$"))
+				vim.notify("gitview: " .. (options.message or last_line ~= "" and last_line or "done"))
+			elseif not (is_visible and options.on_failure and options.on_failure(output)) then
+				-- Without git's hints, those are about commands you'd type yourself.
+				local lines = vim.tbl_filter(function(line)
+					return not vim.startswith(line, "hint:")
+				end, vim.split(output, "\n"))
+				vim.notify("gitview: " .. vim.trim(table.concat(lines, "\n")), vim.log.levels.ERROR)
 			end
 		end)
 	end)
+end
+
+local function run_commit(args, message)
+	run_in_background(vim.list_extend({ "commit", "--file=-" }, args), {
+		list = state.files,
+		label = "committing…", -- your hooks can take a while
+		message = "committed",
+		stdin = message,
+		on_success = function()
+			state.commit_draft = nil
+		end,
+	})
 end
 
 -- Opens a popup to write a commit message, and calls on_done with it.
@@ -2759,6 +2839,191 @@ local function abort_merge()
 		run_git({ "merge", "--abort" })
 		refresh_files()
 	end
+end
+
+-- Returns the selected branch, or warns you and returns nil.
+local function get_selected_branch()
+	local branch = get_selected(state.branches)
+	if branch and branch ~= stashes then
+		return branch
+	end
+	warn("select a branch first")
+end
+
+-- Git is about to change files. Neovim would then have an older version of them, with
+-- your changes on top. Returns whether there are files like that, and warns you.
+local function warn_unsaved_buffers()
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		local name = vim.api.nvim_buf_get_name(buf)
+		if vim.bo[buf].modified and vim.bo[buf].buftype == "" and vim.startswith(name, state.root .. "/") then
+			warn("save " .. name:sub(#state.root + 2) .. " first")
+			return true
+		end
+	end
+	return false
+end
+
+-- Selects the branch you're on, also if the remote branches are shown now.
+local function select_current_branch()
+	local list = state.branches
+	list.tab = "local"
+	list.render()
+	local current = get_current_branch()
+	if not current or not select_item(list, current.id) then
+		select_closest(list, false)
+	end
+	state.branch = get_selected(list)
+	scroll_to_top(list)
+	render_from_top(state.commits)
+	state.commit = get_selected(state.commits) or no_commit
+end
+
+local function switch_branch()
+	local branch = get_selected_branch()
+	if not branch then
+		return
+	elseif branch.is_current then
+		warn("you're already on this branch")
+		return
+	elseif warn_unsaved_buffers() then
+		return
+	end
+
+	local args = { "switch", branch.name }
+	if state.branches.tab == "remote" then
+		-- You can't be on a remote branch, only on a local one that follows it. Use that
+		-- if you have it already.
+		local local_name = branch.name:match("^[^/]+/(.*)")
+		local has_local = vim.iter(get_branches("local")):any(function(other)
+			return other.name == local_name
+		end)
+		args = has_local and { "switch", local_name } or { "switch", "--track", branch.name }
+	end
+	run_in_background(args, {
+		list = state.branches,
+		label = "switching…",
+		message = "switched to " .. args[#args],
+		on_success = select_current_branch,
+	})
+end
+
+local function create_branch()
+	local branch = get_selected_branch()
+	if not branch then
+		return
+	end
+	vim.ui.input({ prompt = ("New branch from %s: "):format(branch.name) }, function(name)
+		name = vim.trim(name or "")
+		if name == "" or (not branch.is_current and warn_unsaved_buffers()) then
+			return
+		end
+		-- No tracking: otherwise a branch from origin/main would pull from that.
+		run_in_background({ "switch", "--no-track", "--create", name, branch.id }, {
+			list = state.branches,
+			label = "creating…",
+			message = "created " .. name,
+			on_success = select_current_branch,
+		})
+	end)
+end
+
+-- Goes to the first conflict, if git stopped because of one. Returns whether it did.
+local function go_to_conflicts()
+	local _, _, conflicts = get_files()
+	if #conflicts == 0 then
+		return false
+	end
+	if next(state.filters) then
+		state.filters = {} -- they can hide your uncommitted changes
+	end
+	select_current_branch()
+	render_from_top(state.files)
+	select_item(state.files, conflicts[1].id)
+	vim.api.nvim_set_current_win(state.files.win)
+	show_selected(state.files)
+	warn(("%d file%s with conflicts"):format(#conflicts, #conflicts == 1 and "" or "s"))
+	return true
+end
+
+local function merge_branch()
+	local branch = get_selected_branch()
+	local current = get_current_branch()
+	if not branch or not current then
+		return
+	elseif branch.is_current then
+		warn("select another branch, it gets merged into the one you're on")
+		return
+	elseif warn_unsaved_buffers() or not confirm(("Merge %s into %s?"):format(branch.name, current.name)) then
+		return
+	end
+	run_in_background({ "merge", "--no-edit", branch.id }, {
+		list = state.branches,
+		label = "merging…",
+		on_success = select_current_branch,
+		on_failure = go_to_conflicts,
+	})
+end
+
+local function delete_branch()
+	local branch = get_selected_branch()
+	if not branch then
+		return
+	elseif state.branches.tab == "remote" then
+		warn("this only deletes local branches")
+		return
+	elseif branch.is_current then
+		warn("you're on this branch, switch to another one first")
+		return
+	elseif not confirm(("Delete the branch %s?"):format(branch.name)) then
+		return
+	end
+	run_in_background({ "branch", "--delete", branch.name }, {
+		list = state.branches,
+		label = "deleting…",
+		on_failure = function(reason)
+			if not reason:find("not fully merged", 1, true) then
+				return false
+			end
+			local question = "%s has commits that aren't merged, you'd lose those. Delete it anyway?"
+			if confirm(question:format(branch.name)) then
+				run_in_background({ "branch", "--delete", "--force", branch.name }, { list = state.branches, label = "deleting…" })
+			end
+			return true
+		end,
+	})
+end
+
+-- Pushes the branch you're on, whichever one is selected.
+local function push()
+	local current = get_current_branch()
+	if not current or current.id == "HEAD" then
+		warn("you're not on a branch")
+		return
+	end
+	local args = { "push" }
+	local upstream = vim.trim(git({ "for-each-ref", "--format=%(upstream)", current.id }) or "")
+	if upstream == "" then
+		local remotes = vim.split(git({ "remote" }) or "", "\n", { trimempty = true })
+		local remote = vim.list_contains(remotes, "origin") and "origin" or remotes[1]
+		if not remote then
+			warn("this repository has no remote")
+			return
+		elseif not confirm(("%s isn't on a remote yet. Push it to %s?"):format(current.name, remote)) then
+			return
+		end
+		args = { "push", "--set-upstream", remote, current.name }
+	end
+	run_in_background(args, { list = state.branches, label = "pushing…" })
+end
+
+local function pull()
+	if not warn_unsaved_buffers() then
+		run_in_background({ "pull", "--ff-only" }, { list = state.branches, label = "pulling…" })
+	end
+end
+
+local function fetch()
+	run_in_background({ "fetch" }, { list = state.branches, label = "fetching…", message = "fetched" })
 end
 
 -- 7. Modes -------------------------------------------------------------------
@@ -2975,7 +3240,14 @@ local function get_keys(list)
 			{ keys = { "<Tab>" }, desc = "Switch between one branch and the graph", run = switch_commits_tab },
 		},
 		branches = {
-			{ keys = { "<Tab>" }, desc = "Switch between local and remote", run = switch_branches_tab },
+			{ keys = { "s", "<Space>" }, desc = "Switch to the branch", command = "git switch", run = switch_branch },
+			{ keys = { "n" }, desc = "New branch from this one", command = "git switch --create", run = create_branch },
+			{ keys = { "m" }, desc = "Merge it into the branch you're on", command = "git merge", run = merge_branch },
+			{ keys = { "d" }, desc = "Delete the branch", command = "git branch --delete", run = delete_branch },
+			{ keys = { "P" }, desc = "Push the branch you're on", command = "git push", run = push },
+			{ keys = { "p" }, desc = "Pull the branch you're on", command = "git pull --ff-only", run = pull },
+			{ keys = { "F" }, desc = "Fetch", command = "git fetch", run = fetch },
+			{ keys = { "<Tab>" }, desc = "Show local or remote branches", run = switch_branches_tab },
 		},
 	}
 	local common = {
