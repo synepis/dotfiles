@@ -725,6 +725,11 @@ local custom_plugins = {
 		doaswrite.setup({ keymap = false })
 		map("n", "<leader>W", doaswrite.write, { desc = "doas [W]rite" })
 	end,
+
+	gitview = function(gitview)
+		gitview.setup({ keymap = false })
+		map("n", "<leader>gg", gitview.toggle_ui, { desc = "[G]it View" })
+	end,
 }
 
 local function load_custom_plugins()
