@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Report whether a reboot (or just a restart of some programs) is needed after an update.
+
+Only reports, never restarts anything. Run it with doas: without root it can
+only look inside your own processes.
+
+Exit code: 0 = nothing to do, 10 = restart some programs, 20 = reboot
+"""
+
+import os
+import re
+import sys
+from pathlib import Path
+
+EXIT_OK = 0
+EXIT_RESTART = 10
+EXIT_REBOOT = 20
+
+# Packages that are only loaded while booting, so no process shows they are outdated.
+BOOT_PACKAGES = ["sys-kernel/linux-firmware"]
+
+# Restarting these on a running system breaks or ends the desktop session.
+REBOOT_SERVICES = {"dbus", "elogind", "greetd"}
+
+# Restarting this one means logging out.
+SESSION_PROCESS = "sway"
+
+# Ignores deleted files that are normal, such as shared memory or files in /tmp.
+SYSTEM_DIRS = ("/usr/", "/lib", "/bin/", "/sbin/", "/opt/")
+DELETED_MARK = " (deleted)"
+
+
+def version_key(release):
+    """6.18.71-p1-gentoo-dist -> [6, 18, 71, 1], so versions compare as numbers."""
+    return [int(number) for number in re.findall(r"\d+", release)]
+
+
+def check_kernel():
+    """Compare the running kernel with the ones installed in /lib/modules."""
+    running = os.uname().release
+    installed = [path.parent.name for path in Path("/lib/modules").glob("*/modules.dep")]
+    reasons = []
+    if installed:
+        newest = max(installed, key=version_key)
+        if version_key(newest) > version_key(running):
+            reasons.append(f"newer kernel installed: {newest} (running {running})")
+    if running not in installed:
+        reasons.append(f"modules of the running kernel are gone ({running}): "
+                       "new hardware or filesystems may not work until you reboot")
+    return reasons
+
+
+def check_boot_packages():
+    """Find boot-only packages that were installed after the last boot."""
+    stat_text = Path("/proc/stat").read_text()
+    boot_time = int(re.search(r"^btime (\d+)", stat_text, re.MULTILINE).group(1))
+    reasons = []
+    for package in BOOT_PACKAGES:
+        # Portage writes COUNTER each time it installs the package
+        for counter in Path("/var/db/pkg").glob(f"{package}-[0-9]*/COUNTER"):
+            if counter.stat().st_mtime > boot_time:
+                reasons.append(f"updated since boot: {package}")
+    return reasons
+
+
+def deleted_files(proc_dir):
+    """Programs and libraries this process still runs although they were replaced on disk."""
+    files = set()
+    for line in (proc_dir / "maps").read_text(errors="replace").splitlines():
+        # address  permissions  offset  device  inode  path
+        fields = line.split(maxsplit=5)
+        if len(fields) < 6 or "x" not in fields[1]:
+            continue
+        path = fields[5]
+        if path.startswith(SYSTEM_DIRS) and path.endswith(DELETED_MARK):
+            files.add(os.path.basename(path.removesuffix(DELETED_MARK)))
+    return files
+
+
+def service_name(proc_dir):
+    """OpenRC puts each service into its own cgroup, named openrc.<service>."""
+    match = re.search(r"openrc\.([^/\n]+)", (proc_dir / "cgroup").read_text())
+    return match.group(1) if match else None
+
+
+def is_user_process(proc_dir):
+    status = (proc_dir / "status").read_text(errors="replace")
+    uid = int(re.search(r"^Uid:\s+(\d+)", status, re.MULTILINE).group(1))
+    return 1000 <= uid < 60000
+
+
+def check_processes():
+    """Sort processes that use replaced files by what it takes to restart them."""
+    found = {"reboot": {}, "service": {}, "session": {}, "program": {}, "system": {}}
+    unreadable = 0
+    for proc_dir in Path("/proc").glob("[0-9]*"):
+        try:
+            files = deleted_files(proc_dir)
+            if not files:
+                continue
+            name = (proc_dir / "comm").read_text().strip()
+            service = service_name(proc_dir)
+            user_process = is_user_process(proc_dir)
+        except PermissionError:
+            unreadable += 1
+            continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the process ended in the meantime
+
+        if proc_dir.name == "1":
+            group = "reboot"
+        elif user_process:
+            group = "session" if name == SESSION_PROCESS else "program"
+        elif service:
+            name = service
+            group = "reboot" if service in REBOOT_SERVICES else "service"
+        else:
+            group = "system"
+        found[group].setdefault(name, set()).update(files)
+    return found, unreadable
+
+
+def describe(name, files):
+    shown = sorted(files)[:3]
+    more = len(files) - len(shown)
+    return f"{name}: {', '.join(shown)}" + (f" and {more} more" if more else "")
+
+
+def print_section(title, lines):
+    if lines:
+        print(title)
+        for line in lines:
+            print(f"  {line}")
+        print()
+
+
+def main():
+    if len(sys.argv) > 1:
+        print(__doc__.strip())
+        return EXIT_OK
+
+    found, unreadable = check_processes()
+    lines = {group: [describe(name, files) for name, files in sorted(names.items())]
+             for group, names in found.items()}
+
+    reboot_reasons = check_kernel() + check_boot_packages()
+    reboot_reasons += [f"still using old files: {line}" for line in lines["reboot"]]
+
+    print_section("REBOOT needed", reboot_reasons)
+    print_section("LOG OUT and back in", lines["session"])
+    print_section("RESTART services (doas rc-service <name> restart)", lines["service"])
+    print_section("RESTART programs", lines["program"])
+    print_section("OTHER system processes with old files", lines["system"])
+
+    if unreadable and os.geteuid() != 0:
+        print(f"note: {unreadable} processes could not be checked, run with doas for all",
+              file=sys.stderr)
+
+    if reboot_reasons:
+        return EXIT_REBOOT
+    if any(lines.values()):
+        return EXIT_RESTART
+    print("Nothing to restart.")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
