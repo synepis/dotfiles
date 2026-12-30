@@ -109,6 +109,7 @@ function M.open_ui()
 	state.branch = git.get_current_branch()
 	state.commit = state.uncommitted
 	state.filters = {}
+	state.marked, state.comparison = nil, nil
 	state.files.collapsed = {}
 
 	ensure_lists()

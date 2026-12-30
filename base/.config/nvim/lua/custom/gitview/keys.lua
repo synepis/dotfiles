@@ -32,7 +32,28 @@ local function move_to_list(step)
 	end
 end
 
--- Switches between local and remote branches.
+-- Finds the remote version of a local branch in the list, or the local one of a remote branch.
+local function find_other_version(list, branch)
+	local by_name
+	for line = 1, vim.api.nvim_buf_line_count(list.buf) do
+		local other = list.items[line]
+		if other and not other.is_special and not branch.is_special then
+			local local_branch, remote_branch = branch, other
+			if list.tab == "local" then
+				local_branch, remote_branch = other, branch
+			end
+			if local_branch.upstream == remote_branch.id then
+				return other
+			elseif local_branch.name == remote_branch.name:match("^[^/]+/(.*)") then
+				by_name = by_name or other -- it doesn't follow it, but it's probably what you want
+			end
+		end
+	end
+	return by_name
+end
+
+-- Switches between local and remote branches. Goes to the other version of the selected
+-- branch if there is one, otherwise to what you had selected there the last time.
 local function switch_branches_tab()
 	local list = state.branches
 	local selected = lists.get_selected(list)
@@ -49,7 +70,9 @@ local function switch_branches_tab()
 		util.notify("there are no remote branches")
 	end
 
-	if not lists.select_item(list, list.selected_ids[list.tab]) and list.tab == "local" then
+	local other = selected and list.tab == new_tab and find_other_version(list, selected)
+	local new_id = other and other.id or list.selected_ids[list.tab]
+	if not lists.select_item(list, new_id) and list.tab == "local" then
 		local current = git.get_current_branch()
 		lists.select_item(list, current and current.id)
 	end
@@ -97,6 +120,8 @@ local function get_keys(list)
 			{ keys = { "e" }, desc = "Edit the message of the commit", run = actions.reword_commit },
 			{ keys = { "r" }, desc = "Revert the commit", command = "git revert", run = actions.revert_commit },
 			{ keys = { "n" }, desc = "New branch from this commit", command = "git switch --create", run = actions.create_branch_from_commit },
+			{ keys = { "v" }, desc = "Mark it, to compare it with another one", run = actions.toggle_mark },
+			{ keys = { "=" }, desc = "Compare the marked one with this one", command = "git diff", run = actions.compare },
 			{ keys = { "<Tab>" }, desc = "Show one branch or the graph", run = switch_commits_tab },
 			{ keys = { "s" }, desc = "Apply the stash", command = "git stash apply", run = actions.apply_stash, is_for_stash = true },
 			{ keys = { "p" }, desc = "Pop: apply it, then drop it", command = "git stash pop", run = actions.pop_stash, is_for_stash = true },
@@ -106,7 +131,9 @@ local function get_keys(list)
 			{ keys = { "s" }, desc = "Switch to the branch", command = "git switch", run = actions.switch_branch },
 			{ keys = { "n" }, desc = "New branch from this one", command = "git switch --create", run = actions.create_branch_from_branch },
 			{ keys = { "m" }, desc = "Merge it into the branch you're on", command = "git merge", run = actions.merge_branch },
-			{ keys = { "d" }, desc = "Delete the branch", command = "git branch --delete", run = actions.delete_branch },
+			{ keys = { "v" }, desc = "Mark it, to compare it with another one", run = actions.toggle_mark },
+			{ keys = { "=" }, desc = "Compare the marked one with this one", command = "git diff", run = actions.compare },
+			{ keys = { "d" }, desc = "Delete the branch, or remove a comparison", command = "git branch --delete", run = actions.delete_branch },
 			{ keys = { "P" }, desc = "Push the branch you're on", command = "git push", run = actions.push },
 			{ keys = { "p" }, desc = "Pull the branch you're on", command = "git pull --ff-only", run = actions.pull },
 			{ keys = { "F" }, desc = "Fetch", command = "git fetch", run = actions.fetch },

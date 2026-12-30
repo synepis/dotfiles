@@ -1000,6 +1000,121 @@ test("check out a commit, and go back", function()
 	is_equal(sh("cat a.txt"), "c")
 end)
 
+-- What's selected in the three lists, and what the diff shows.
+local function get_selection()
+	return lua([[
+		local state = require("custom.gitview.state")
+		local function get(list)
+			local item = list.items[vim.api.nvim_win_get_cursor(list.win)[1] ]
+			return item and (item.path or item.name or item.id:match("^%a+")) or "-"
+		end
+		local left, right = state.left.side, state.right.side
+		return ("%s | %s | %s | %s - %s"):format(get(state.branches), get(state.commits), get(state.files), left and left.label or "", right and right.label or "")
+	]])
+end
+
+test("compare two branches and two commits", function()
+	commit("same.txt", "same", "second")
+	sh("git switch -qc feature; echo b > a.txt; mkdir d; echo n > d/new; git add .; git commit -qm on-feature")
+	sh("git switch -q main; git mv same.txt moved.txt; git commit -qm moved; echo dirty >> a.txt")
+	open()
+	select_line("branches", "feature")
+	press("=")
+	assert(get_messages():find("mark the other one first", 1, true), get_messages())
+	select_line("branches", "main")
+	press("v=")
+	assert(get_messages():find("select another", 1, true), get_messages())
+	select_line("branches", "feature")
+	press("=")
+	is_equal(get_selection(), "compare | compare | d/new | main - feature")
+	is_equal(get_list("branches"), "    main → feature\n    feature\n  * main")
+	is_equal(get_list("files"), "    ▼ d/\n      A new\n    M a.txt\n    R same.txt")
+	select_line("files", "a.txt")
+	is_equal(lua([[
+		local state = require("custom.gitview.state")
+		local function get(pane) return vim.api.nvim_buf_get_lines(pane.buf, 0, 1, false)[1] end
+		return get(state.left) .. get(state.right)
+	]]), "ab") -- not "dirty", it's about commits
+	select_line("files", "R same.txt")
+	is_equal(get_selection(), "compare | compare | same.txt | main - feature")
+	press("d")
+	is_equal(sh("git status --short"), "M a.txt")
+
+	-- It stays when you look at something else, and after a refresh.
+	press("R")
+	is_equal(get_selection(), "compare | compare | same.txt | main - feature")
+	press(".")
+	is_equal(get_selection(), "main | uncommitted | a.txt | staged - working")
+
+	-- Two commits, from different branches, in the graph.
+	select_line("commits", "Uncommitted")
+	press("<Tab>")
+	select_line("commits", "on-feature")
+	press("v")
+	select_line("commits", "first")
+	press("=")
+	assert(get_list("files"):find("D new", 1, true), get_list("files"))
+	assert(not get_list("branches"):find("main → feature", 1, true), "the old one is still there")
+	select_line("branches", "→")
+	press("d")
+	vim.wait(200)
+	assert(not get_list("branches"):find("→", 1, true), get_list("branches"))
+	assert(vim.startswith(get_selection(), "main |"), get_selection())
+end)
+
+test("compare two commits with the same files", function()
+	commit("b.txt", "b", "second")
+	sh("git branch other; git commit -q --amend -m 'other message'")
+	open()
+	select_line("branches", "main")
+	press("v")
+	select_line("branches", "other")
+	press("=")
+	assert(get_list("files"):find("exactly the same files", 1, true), get_list("files"))
+	is_equal(get_shown_file(), "")
+end)
+
+test("the mark is visible, and v removes it", function()
+	open()
+	local function is_marked()
+		return lua([[
+			vim.cmd("redraw")
+			local win = require("custom.gitview.state").branches.win
+			local text, row = "", vim.fn.screenpos(win, 1, 1).row
+			for col = 1, 40 do
+				text = text .. vim.fn.screenstring(row, col)
+			end
+			return text:find("marked", 1, true) ~= nil
+		]])
+	end
+	select_line("branches", "main")
+	assert(not is_marked(), "marked already")
+	press("v")
+	assert(is_marked(), "not marked")
+	press("v")
+	assert(not is_marked(), "still marked")
+end)
+
+test("<Tab> goes to the other version of a branch", function()
+	sh("git branch one; git branch two; git branch only-here; git branch follows")
+	sh("git clone -q . ../remote$$; git remote add origin $PWD/../remote$$; git -C ../remote$$ branch one; git -C ../remote$$ branch two; git -C ../remote$$ branch zz-other; git fetch -q; git branch -q -u origin/zz-other follows")
+	open()
+	for from, to in pairs({ one = "origin/one", two = "origin/two", follows = "origin/zz-other", main = "origin/main" }) do
+		select_line("branches", " " .. from)
+		press("<Tab>")
+		assert(vim.startswith(get_selection(), to .. " |"), get_selection())
+		press("<Tab>")
+		assert(vim.startswith(get_selection(), from .. " |"), get_selection())
+	end
+	-- Without another version it goes to what you had there the last time.
+	select_line("branches", " one")
+	press("<Tab>")
+	press("<Tab>")
+	select_line("branches", "only-here")
+	press("<Tab>")
+	assert(vim.startswith(get_selection(), "origin/one |"), get_selection())
+end)
+
 test("back to the current branch and changes", function()
 	commit("b.txt", "b", "second")
 	sh("git branch other HEAD~1; git switch -q other; echo o > o.txt; git add .; git commit -qm 'on other'; git switch -q main")

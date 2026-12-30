@@ -103,7 +103,11 @@ function M.show_file(file)
 	if state.conflict_view and state.conflict_view.id ~= file.id then
 		state.conflict_view = nil
 	end
-	if file.commit_id then
+	if file.comparison then
+		local old, new = file.comparison.old, file.comparison.new
+		local old_version = old.hash .. ":" .. (file.old_path or file.path)
+		open_stored_diff(file, old_version, old.name, new.hash .. ":" .. file.path, new.name)
+	elseif file.commit_id then
 		local id = file.commit_id
 		local label = file.is_stashed and "stash" or id
 		local old_version = id .. "^:" .. (file.old_path or file.path)

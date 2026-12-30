@@ -420,6 +420,26 @@ function M.get_stashes()
 	return commits
 end
 
+-- Reads what "git diff-tree --name-status -z" returns, see get_commit_files().
+local function parse_changed_files(output, commit_id)
+	local fields = vim.split(output or "", "\0", { trimempty = true })
+	local files = {}
+	local i = 1
+	while i <= #fields do
+		-- "M", path or "R100", old path, path. The number is the similarity.
+		local file = { status = fields[i]:sub(1, 1), commit_id = commit_id }
+		if file.status:match("[RC]") then
+			i = i + 1
+			file.old_path = fields[i]
+		end
+		file.path = fields[i + 1]
+		file.id = commit_id .. ":" .. file.path
+		table.insert(files, file)
+		i = i + 2
+	end
+	return files
+end
+
 -- Returns the files a commit changed, as a list of
 -- { id = ..., status = "M", path = "lua/foo.lua", commit_id = "a1b2c3d" }.
 -- Renamed and copied files also have an old_path.
@@ -436,21 +456,17 @@ function M.get_commit_files(commit_id, commit_hash)
 		"--diff-merges=first-parent", -- merges: what they brought into this branch
 		"--find-renames",
 	}, commit_hash)
-	local fields = vim.split(output or "", "\0", { trimempty = true })
+	return parse_changed_files(output, commit_id)
+end
 
-	local files = {}
-	local i = 1
-	while i <= #fields do
-		-- "M", path or "R100", old path, path. The number is the similarity.
-		local file = { status = fields[i]:sub(1, 1), commit_id = commit_id }
-		if file.status:match("[RC]") then
-			i = i + 1
-			file.old_path = fields[i]
-		end
-		file.path = fields[i + 1]
-		file.id = commit_id .. ":" .. file.path
-		table.insert(files, file)
-		i = i + 2
+-- Returns the files that differ between the two commits of a comparison, like
+-- get_commit_files(). They also have the comparison itself.
+function M.get_compared_files(comparison)
+	local args = { "diff-tree", "-r", "--name-status", "-z", "--find-renames" }
+	local output = run.git(vim.list_extend(args, { comparison.old.hash, comparison.new.hash }))
+	local files = parse_changed_files(output, comparison.id)
+	for _, file in ipairs(files) do
+		file.comparison = comparison
 	end
 	return files
 end
@@ -491,6 +507,11 @@ end
 -- Whether a remote branch has a commit, as of your last fetch.
 function M.is_pushed(revision)
 	return run.git({ "for-each-ref", "--count=1", "--contains=" .. revision, "refs/remotes" }) ~= ""
+end
+
+-- Returns the full hash of the commit that a branch is at.
+function M.get_commit_hash(branch_id)
+	return vim.trim(run.git({ "rev-parse", "--verify", branch_id .. "^{commit}" }) or "")
 end
 
 -- Returns the whole message of a commit, or "" if there are no commits yet.

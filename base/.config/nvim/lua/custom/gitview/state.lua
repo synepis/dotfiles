@@ -64,6 +64,11 @@ local state = {
 	pane_keys = nil, -- { buf = ..., keys = {...} }, see keys.update_pane_keys()
 	branch = nil, -- whose commits are listed, nil if there are no branches yet
 	commit = nil, -- whose files are listed, can be uncommitted or no_commit
+	-- For comparing two commits, or the last commits of two branches:
+	--   marked       the first one, { id = ..., name = "main", hash = ... }
+	--   comparison   see actions.compare(). It's in the list of branches, like the stashes.
+	marked = nil,
+	comparison = nil,
 	filters = {}, -- which commits to show: key of a filter_field -> what you typed
 	commit_limit = config.first_commit_limit,
 	lists_width = 40, -- also follows your resizing
@@ -84,7 +89,8 @@ state.uncommitted = { id = "uncommitted", is_uncounted = true }
 
 -- Stands for your stashes in the list of branches, as if they were the commits of
 -- a branch. That's almost true: a stash is a commit, it just isn't on a branch.
-state.stashes = { id = "stashes", is_uncounted = true }
+-- is_special: it's in the list of branches but isn't one. See also state.comparison.
+state.stashes = { id = "stashes", is_uncounted = true, is_special = true }
 
 -- The last line of the commits, if there are more.
 state.load_more = { id = "load_more", is_uncounted = true }

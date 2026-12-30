@@ -44,6 +44,14 @@ function state.files.render()
 		lists.set_list(state.files, { get_section("Files", {}) })
 		return
 	end
+	if commit == state.comparison then
+		local section = get_section("Files that differ", git.get_compared_files(commit))
+		if #section.rows == 0 then
+			section.notes = { "Both have exactly the same files." }
+		end
+		lists.set_list(state.files, { section })
+		return
+	end
 	if commit.is_stash then
 		local section = get_section("Files in " .. commit.name, git.get_stash_files(commit))
 		section.notes = { commit.subject, commit.date }
@@ -78,9 +86,10 @@ function state.files.render()
 	lists.set_list(state.files, sections)
 end
 
--- Whether the graph is shown. Stashes have no graph, they're always a plain list.
+-- Whether the graph is shown. Stashes have no graph, they're always a plain list. So is a
+-- comparison.
 local function is_graph_shown()
-	return state.commits.tab == "graph" and state.branch ~= state.stashes
+	return state.commits.tab == "graph" and not (state.branch and state.branch.is_special)
 end
 
 -- Whether to show "Uncommitted changes" in the list of commits.
@@ -155,7 +164,16 @@ end
 function state.commits.render()
 	local list, branch = state.commits, state.branch
 	list.when_loaded = nil
-	list.hides_tabs = branch == state.stashes
+	list.hides_tabs = branch ~= nil and branch.is_special
+	if branch and branch == state.comparison then
+		list.shown = nil
+		local old, new = branch.old, branch.new
+		local notes = { ("old: %s (%s)"):format(old.name, old.hash:sub(1, 8)), ("new: %s (%s)"):format(new.name, new.hash:sub(1, 8)) }
+		-- The comparison is also the only thing in its own list.
+		local rows = { { text = "All differences", item = branch } }
+		lists.set_list(list, { { title = "Comparison", hides_total = true, notes = notes, rows = rows } })
+		return
+	end
 	if branch == state.stashes then
 		list.shown = nil
 		local rows = {}
@@ -291,6 +309,10 @@ function state.branches.render()
 	local distances = list.tab == "local" and get_distances(branches) or {}
 
 	local rows = {}
+	if state.comparison then
+		local text = ("  %s → %s"):format(state.comparison.old.name, state.comparison.new.name)
+		table.insert(rows, { text = text, item = state.comparison })
+	end
 	local stash_count = list.tab == "local" and #git.get_stashes() or 0
 	if stash_count > 0 then
 		table.insert(rows, { text = ("  Stashes (%d)"):format(stash_count), item = state.stashes })
@@ -710,9 +732,9 @@ function M.refresh(options)
 	local branch = lists.get_selected(list)
 	-- You switched to another branch, in lazygit for example, so follow you.
 	local has_switched = old_branch and old_branch.is_current and branch and not branch.is_current
-	-- Or your last stash is gone.
-	local has_no_stashes = old_branch == state.stashes and branch ~= state.stashes
-	if options.to_current_branch or has_switched or has_no_stashes then
+	-- Or your last stash is gone, or the comparison.
+	local is_special_gone = old_branch and old_branch.is_special and branch ~= old_branch
+	if options.to_current_branch or has_switched or is_special_gone then
 		branch = git.get_current_branch() or branch
 		lists.select_item(list, branch and branch.id)
 		lists.scroll_to_top(list)

@@ -13,7 +13,7 @@ function M.set_filters(filters)
 		return
 	end
 	state.filters = filters
-	if next(filters) and state.branch == state.stashes then
+	if next(filters) and state.branch and state.branch.is_special then
 		-- Filters are for commits, so go to the branch you're on.
 		state.branch = git.get_current_branch()
 		lists.select_item(state.branches, state.branch and state.branch.id)

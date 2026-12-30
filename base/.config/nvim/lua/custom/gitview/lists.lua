@@ -30,7 +30,8 @@ end
 -- an item it can't be selected. A row can have highlights: "0,3,Title;4,9,Comment;" means
 -- columns 0 to 2 and 4 to 8. With many commits, text takes a lot less memory than tables.
 -- Its right_text is shown at the right edge of the window, over a text that's too long.
--- A section can also have notes, lines of text above the rows that can't be selected.
+-- A section can also have notes, lines of text above the rows that can't be selected. With
+-- hides_total its title doesn't show how many items it has.
 -- We add to each section:
 --   first_line   where it starts, that's its title except for the first section
 --   total        how many items it has, "100+" if there may be more
@@ -113,9 +114,13 @@ function M.draw_highlights(list, line)
 			ephemeral = true, -- only for this time
 		})
 	end
-	if (list.right_texts[line] or "") ~= "" then
+	local right_text = list.right_texts[line] or ""
+	if state.marked and list.items[line] and list.items[line].id == state.marked.id then
+		right_text = "marked"
+	end
+	if right_text ~= "" then
 		vim.api.nvim_buf_set_extmark(list.buf, state.namespace, line - 1, 0, {
-			virt_text = { { " " .. list.right_texts[line] .. " ", "GitviewFilter" } },
+			virt_text = { { " " .. right_text .. " ", "GitviewFilter" } },
 			virt_text_pos = "right_align",
 			ephemeral = true,
 		})
@@ -159,6 +164,9 @@ local function update_titles(list)
 		local position = is_selected and item and item.position
 		local title = ("%s (%s%s)"):format(section.title, position and position .. "/" or "", section.total)
 
+		if section.hides_total then
+			title = section.title
+		end
 		if section.first_line <= top_line then
 			top_title = title
 		end
@@ -183,7 +191,7 @@ local function update_titles(list)
 	elseif state.running and state.running.list == list then
 		suffix = suffix .. " " .. state.running.label .. " "
 	end
-	if list == state.commits and state.branch ~= state.stashes and next(state.filters) then
+	if list == state.commits and not (state.branch and state.branch.is_special) and next(state.filters) then
 		suffix = suffix .. (" %%#GitviewFilter#▼%d%%#Normal# "):format(vim.tbl_count(state.filters))
 	end
 	if list == M.get_current_list() then

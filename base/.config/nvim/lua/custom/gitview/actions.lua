@@ -505,7 +505,7 @@ end
 -- Returns the selected branch, or warns you and returns nil.
 local function get_selected_branch()
 	local branch = lists.get_selected(state.branches)
-	if branch and branch ~= state.stashes then
+	if branch and not branch.is_special then
 		return branch
 	end
 	util.warn("select a branch first")
@@ -622,6 +622,12 @@ function M.merge_branch()
 end
 
 function M.delete_branch()
+	local selected = lists.get_selected(state.branches)
+	if selected and selected == state.comparison then
+		state.comparison = nil
+		panes.refresh()
+		return
+	end
 	local branch = get_selected_branch()
 	if not branch then
 		return
@@ -724,6 +730,58 @@ local function get_selected_commit()
 		return commit
 	end
 	util.warn("select a commit first")
+end
+
+-- Returns the selected commit or branch as { id = ..., name = "main", hash = ... }, or warns
+-- you and returns nil. For a branch that's the last commit it has now.
+local function get_selected_version()
+	if lists.get_current_list() == state.branches then
+		local branch = get_selected_branch()
+		return branch and { id = branch.id, name = branch.name, hash = git.get_commit_hash(branch.id) }
+	end
+	local commit = get_selected_commit()
+	return commit and { id = commit.id, name = commit.id, hash = commit.hash }
+end
+
+-- Marks the selected commit or branch as the first one to compare, or unmarks it.
+function M.toggle_mark()
+	local version = get_selected_version()
+	if version then
+		local is_marked = state.marked and state.marked.id == version.id
+		state.marked = not is_marked and version or nil
+		vim.cmd("redraw!") -- the mark is only drawn, see lists.draw_highlights()
+	end
+end
+
+-- Compares the marked commit or branch with the selected one: which files differ, and how.
+-- They don't need to have anything to do with each other.
+function M.compare()
+	local old, new = state.marked, get_selected_version()
+	if not new then
+		return
+	elseif not old then
+		util.warn("mark the other one first, with v")
+		return
+	elseif old.hash == new.hash then
+		util.warn(old.id == new.id and "this is the marked one, select another" or "these are the same commit")
+		return
+	end
+	state.marked = nil
+	-- It's in the list of branches, and also in its own list of commits.
+	state.comparison = {
+		id = ("compare %s %s"):format(old.hash, new.hash),
+		is_uncounted = true,
+		is_special = true,
+		old = old,
+		new = new,
+	}
+	lists.refresh_list(state.branches)
+	lists.select_item(state.branches, state.comparison.id)
+	lists.scroll_to_top(state.branches)
+	panes.show_selected(state.branches)
+	vim.api.nvim_set_current_win(state.files.win)
+	panes.show_selected(state.files)
+	vim.cmd("redraw!")
 end
 
 -- Puts the files back to how they were at a commit. You're not on a branch then, git calls
