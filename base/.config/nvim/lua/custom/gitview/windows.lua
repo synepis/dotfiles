@@ -1,4 +1,4 @@
--- The sizes of our windows, and closing them.
+-- The sizes of our windows, closing them, and opening files outside of them.
 
 local state = require("custom.gitview.state")
 local util = require("custom.gitview.util")
@@ -38,6 +38,98 @@ function M.restore_sizes()
 	for _, list in ipairs(lists.get_lists()) do
 		lists.scroll_to_top(list)
 	end
+end
+
+-- Finds a window for a regular file outside our tabpage, or nil.
+local function find_window_elsewhere()
+	local tabs = vim.api.nvim_list_tabpages()
+	-- Start with the tabpage you were in before this one.
+	local previous_tab = tabs[vim.fn.tabpagenr("#")]
+	if previous_tab then
+		table.insert(tabs, 1, previous_tab)
+	end
+
+	for _, tab in ipairs(tabs) do
+		if tab ~= state.tab then
+			local wins = vim.api.nvim_tabpage_list_wins(tab)
+			table.insert(wins, 1, vim.api.nvim_tabpage_get_win(tab))
+			for _, win in ipairs(wins) do
+				local is_float = vim.api.nvim_win_get_config(win).relative ~= ""
+				local is_regular = vim.bo[vim.api.nvim_win_get_buf(win)].buftype == ""
+				if is_regular and not is_float and not vim.wo[win].winfixbuf then
+					return win
+				end
+			end
+		end
+	end
+end
+
+-- Shows a buffer in another tabpage and returns the window it's in, without going there.
+-- cursor is optional.
+function M.show_elsewhere(buf, cursor)
+	local win = find_window_elsewhere()
+	if win then
+		vim.api.nvim_win_call(win, function()
+			vim.cmd("normal! m'") -- so <C-o> goes back to where you were
+		end)
+		vim.api.nvim_win_set_buf(win, buf)
+	else
+		vim.api.nvim_set_current_win(state.right.win)
+		vim.cmd("tab split")
+		vim.cmd("diffoff")
+		vim.cmd("setlocal winbar<") -- the split copied our title
+		win = vim.api.nvim_get_current_win()
+		vim.api.nvim_win_set_buf(win, buf)
+		vim.api.nvim_set_current_tabpage(state.tab)
+	end
+
+	if cursor then
+		-- It can be from another version of the file, with more lines.
+		local line = math.min(cursor[1], vim.api.nvim_buf_line_count(buf))
+		vim.api.nvim_win_set_cursor(win, { line, cursor[2] })
+	end
+	vim.api.nvim_win_call(win, function()
+		vim.cmd("normal! zvzz")
+	end)
+	return win
+end
+
+-- Goes to the real file in another tabpage: the selected one, or the one in the diff. From
+-- the diff also to the same line.
+function M.open_file()
+	local file, cursor = lists.get_selected(state.files), nil
+	if not lists.get_current_list() then
+		file = state.shown_file
+		-- Neovim keeps the cursors of the panes on the same line, and this one is the closest
+		-- to the real file.
+		cursor = vim.api.nvim_win_get_cursor(state.merged.side and state.merged.win or state.right.win)
+	end
+	if not file then
+		return
+	elseif file.files then
+		util.warn("this is a directory, select a file to open")
+		return
+	end
+	local path = vim.fs.joinpath(state.root, file.path)
+	local stat = vim.uv.fs_stat(path)
+	if not stat or stat.type ~= "file" then
+		util.warn(stat and "this isn't a file" or "this file doesn't exist anymore")
+		return
+	end
+
+	local buf = vim.fn.bufadd(path)
+	vim.bo[buf].buflisted = true -- the preview doesn't do that
+	-- You may already have it open somewhere.
+	for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+		if vim.api.nvim_win_get_tabpage(win) ~= state.tab then
+			if cursor then
+				vim.api.nvim_win_set_cursor(win, { math.min(cursor[1], vim.api.nvim_buf_line_count(buf)), cursor[2] })
+			end
+			vim.api.nvim_set_current_win(win)
+			return
+		end
+	end
+	vim.api.nvim_set_current_win(M.show_elsewhere(buf, cursor))
 end
 
 -- Edited files that aren't in the buffer list would be easy to forget about, and

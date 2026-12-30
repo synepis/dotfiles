@@ -56,6 +56,8 @@ function M.build_lines(sections)
 			if row.item and not row.item.is_uncounted then
 				count = count + 1
 				row.item.position = count
+			elseif row.item then
+				count = count + (row.item.hidden_count or 0) -- files in a collapsed directory
 			end
 			highlights[#lines] = row.highlights
 			right_texts[#lines] = row.right_text

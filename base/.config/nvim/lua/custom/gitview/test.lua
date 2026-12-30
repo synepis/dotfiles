@@ -94,6 +94,10 @@ local function wait_for_git(script, expected)
 	vim.wait(150) -- for the refresh after it
 end
 
+local function get_messages()
+	return lua([[return vim.fn.execute("messages")]])
+end
+
 -- Commits a file with this text.
 local function commit(path, text, message)
 	vim.fn.writefile(vim.split(text, "\n"), vim.fs.joinpath(repo, path))
@@ -107,6 +111,9 @@ local function open()
 		vim.opt.runtimepath:prepend(...)
 		vim.cmd.edit("a.txt")
 		require("custom.gitview").setup()
+		-- What the tests look for, whatever your own settings are.
+		local config = require("custom.gitview.config")
+		config.open_symbol, config.collapsed_symbol = "▼", "▶"
 		require("custom.gitview").toggle_ui()
 	]], config_dir)
 	vim.wait(400)
@@ -147,6 +154,406 @@ test("stage a part of a file in the diff", function()
 	wait_for_git("git show :b.txt | tr '\\n' ' '", "one 2 3 4 5 6 7 8 9")
 end)
 
+-- Makes changes in several directories.
+local function make_tree()
+	sh("mkdir -p lua/custom/git docs 'x y'; echo 1 > lua/custom/git/one.lua; echo 2 > lua/custom/git/two.lua")
+	sh("echo 3 > lua/custom/init.lua; echo 4 > docs/help.txt; echo 5 > 'x y/z'; echo change >> a.txt")
+end
+
+local function get_shown_file()
+	return lua([[local shown = require("custom.gitview.state").shown_file; return shown and shown.path or ""]])
+end
+
+test("files are in a tree", function()
+	make_tree()
+	open()
+	is_equal(get_list("files"), table.concat({
+		"    ▼ docs/",
+		"      ? help.txt",
+		"    ▼ lua/custom/",
+		"      ▼ git/",
+		"        ? one.lua",
+		"        ? two.lua",
+		"      ? init.lua",
+		"    ▼ x y/",
+		"      ? z",
+		"    M a.txt",
+		"",
+		"Staged (0)",
+	}, "\n"))
+	is_equal(get_shown_file(), "docs/help.txt")
+	select_line("files", "lua/custom/")
+	is_equal(get_shown_file(), "lua/custom/git/one.lua") -- the first file in it
+end)
+
+test("collapse and open a directory", function()
+	make_tree()
+	open()
+	select_line("files", "lua/custom/")
+	press("<CR>")
+	assert(get_list("files"):find("▶ lua/custom/ (3)", 1, true), get_list("files"))
+	assert(not get_list("files"):find("init.lua", 1, true), get_list("files"))
+	press("R")
+	assert(get_list("files"):find("▶ lua/custom/ (3)", 1, true), "a refresh opened it")
+	press("j")
+	is_equal(get_shown_file(), "x y/z")
+	press("k<CR>")
+	assert(get_list("files"):find("two.lua", 1, true), get_list("files"))
+end)
+
+test("stage and unstage a directory", function()
+	make_tree()
+	open()
+	select_line("files", "lua/custom/")
+	press("s")
+	is_equal(sh("git diff --cached --name-only | wc -l | tr -d ' '"), "3")
+	vim.wait(200)
+	is_equal(get_shown_file(), "x y/z") -- moved on
+	is_equal(vim.trim(lua("return vim.api.nvim_get_current_line()")), "? z") -- on the file, not on "x y/"
+	select_line("files", "lua/custom/")
+	press("s")
+	is_equal(sh("git diff --cached --name-only"), "")
+end)
+
+test("staging a directory leaves conflicts in it alone", function()
+	sh("mkdir d; echo 1 > d/c; echo 1 > d/n; git add .; git commit -qm d; git switch -qc other; echo o > d/c; git commit -qam o")
+	sh("git switch -q main; echo m > d/c; git commit -qam m; git merge other >/dev/null || true; echo 2 > d/n")
+	open()
+	lua([[
+		local list = require("custom.gitview.state").files
+		for line, item in pairs(list.items) do
+			if item.files and not item.files[1].conflicted then
+				vim.api.nvim_win_set_cursor(list.win, { line, 0 })
+			end
+		end
+	]])
+	press("s")
+	is_equal(sh("git status --short"), "UU d/c\nM  d/n")
+	select_line("files", "d/") -- the conflicts come first
+	press("s")
+	is_equal(sh("git status --short"), "UU d/c\nM  d/n")
+	assert(get_messages():find("d/c: this file still has conflict markers", 1, true), get_messages())
+end)
+
+test("staging one file after the other skips directories", function()
+	make_tree()
+	open()
+	for count, shown in ipairs({ "lua/custom/git/one.lua", "lua/custom/git/two.lua", "lua/custom/init.lua", "x y/z", "a.txt" }) do
+		press("s")
+		vim.wait(200)
+		is_equal(get_shown_file(), shown)
+		is_equal(sh("git diff --cached --name-only | wc -l | tr -d ' '"), tostring(count))
+	end
+	press("s")
+	vim.wait(200)
+	is_equal(sh("git diff --cached --name-only | wc -l | tr -d ' '"), "6")
+	is_equal(get_shown_file(), "a.txt") -- the last one: follows it to the staged files
+end)
+
+test("saving in the diff keeps a directory collapsed", function()
+	make_tree()
+	open()
+	select_line("files", "lua/custom/")
+	press("<CR>")
+	lua([[
+		vim.api.nvim_set_current_win(require("custom.gitview.state").right.win)
+		vim.api.nvim_buf_set_lines(0, 0, 0, false, { "more" })
+		vim.cmd("silent write")
+	]])
+	vim.wait(300)
+	assert(get_list("files"):find("▶ lua/custom/ (3)", 1, true), get_list("files"))
+	is_equal(get_shown_file(), "lua/custom/git/one.lua")
+	press("<Esc>")
+	select_line("files", "a.txt")
+end)
+
+test("the history of a file and a directory", function()
+	commit("b.txt", "b", "other")
+	sh("mkdir -p d/e; echo 1 > d/e/f; echo 1 > d/g; git add .; git commit -qm 'in d'; echo 2 > d/e/f; git commit -qam 'also in d'; echo 3 > d/g; git commit -qam 'only g'; echo x >> d/e/f")
+	open()
+	select_line("files", "d/e/")
+	press("H")
+	vim.wait(300)
+	local commits = get_list("commits")
+	assert(commits:find("also in d", 1, true) and not commits:find("only g", 1, true), commits)
+	select_line("commits", "in d")
+	vim.wait(200)
+	press("<BS>")
+	press("l")
+	vim.wait(200)
+	assert(get_list("commits"):find("other", 1, true), get_list("commits"))
+end)
+
+test("stage one of two deletions", function()
+	commit("b.txt", "1\n2\n3\n4\n5\n6", "six lines")
+	sh("sed -i.bak -e 2d -e 5d b.txt; rm b.txt.bak")
+	open()
+	select_line("files", "M b.txt")
+	press("<CR>2ggdp") -- on 3, the line below the first deletion
+	wait_for_git("git show :b.txt | tr '\\n' ' '", "1 3 4 5 6")
+end)
+
+test("stage one of two deleted lines next to each other", function()
+	commit("b.txt", "1\n2\n3\n4", "four lines")
+	sh("sed -i.bak -e 2,3d b.txt; rm b.txt.bak")
+	open()
+	select_line("files", "M b.txt")
+	press("<CR>")
+	lua([[vim.api.nvim_set_current_win(require("custom.gitview.state").left.win)]])
+	press("2ggdd") -- in the staged version
+	wait_for_git("git show :b.txt | tr '\\n' ' '", "1 3 4")
+end)
+
+-- Goes to a line of the "left" or "right" side of the diff.
+local function go_to(side, line)
+	lua([[
+		local side, line = ...
+		local win = require("custom.gitview.state")[side].win
+		vim.api.nvim_set_current_win(win)
+		vim.api.nvim_win_set_cursor(win, { line, 0 })
+	]], side, line)
+end
+
+-- Each: what sed changes in the lines 1 to 9, where the cursor is, the keys, what's staged then.
+for _, case in ipairs({
+	{ "s/3/three/;s/7/seven/", "right", 3, "s", "1 2 three 4 5 6 7 8 9" },
+	{ "s/3/three/;s/7/seven/", "left", 7, "s", "1 2 3 4 5 6 seven 8 9" },
+	{ "3d;7d", "right", 3, "s", "1 2 4 5 6 7 8 9" }, -- below the deletion
+	{ "3d;7d", "right", 2, "s", "1 2 4 5 6 7 8 9" }, -- above it
+	{ "3d;7d", "left", 3, "s", "1 2 4 5 6 7 8 9" }, -- on it
+	{ "3d;9d", "right", 7, "s", "1 2 3 4 5 6 7 8" }, -- at the end
+	{ "1d;5d", "right", 1, "s", "2 3 4 5 6 7 8 9" }, -- at the start
+	{ "3d;7d", "right", 4, "s", "1 2 3 4 5 6 7 8 9" }, -- no change here
+	{ "3d;4d;5d", "left", 4, "Vs", "1 2 3 5 6 7 8 9" }, -- one of three
+	{ "3a\\\nx\\\ny\\\nz", "right", 5, "Vs", "1 2 3 y 4 5 6 7 8 9" },
+	{ "s/[345]/&&/", "right", 5, "Vks", "1 2 3 44 55 6 7 8 9" }, -- selected upwards
+}) do
+	local script, side, line, keys, expected = unpack(case)
+	test(("s in the diff: %s, %s %d %s"):format(script:gsub("\n", " "), side, line, keys), function()
+		commit("b.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9", "nine lines")
+		sh(("sed -i.bak '%s' b.txt; rm b.txt.bak"):format(script))
+		local working = sh("cat b.txt")
+		open()
+		select_line("files", "M b.txt")
+		go_to(side, line)
+		press(keys)
+		vim.wait(200)
+		is_equal(sh("git show :b.txt | tr '\\n' ' '"), expected)
+		is_equal(sh("cat b.txt"), working)
+	end)
+end
+
+test("s in the diff of a staged file unstages", function()
+	commit("b.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9", "nine lines")
+	for _, side in ipairs({ "left", "right" }) do
+		sh("sed -i.bak 's/3/three/;s/7/seven/' b.txt; rm b.txt.bak; git add .")
+		if not child then
+			open()
+		end
+		press("R")
+		select_line("files", "Staged")
+		press("G")
+		vim.wait(200)
+		go_to(side, 3)
+		press("s")
+		wait_for_git("git show :b.txt | tr '\\n' ' '", "1 2 3 4 5 6 seven 8 9")
+		press("<Esc>")
+	end
+end)
+
+test("s in the diff, a part of a new file", function()
+	sh("printf 'one\\ntwo\\nthree\\n' > new.txt")
+	open()
+	select_line("files", "new.txt")
+	go_to("right", 2)
+	press("Vs")
+	wait_for_git("git show :new.txt", "two")
+end)
+
+test("s only stages in navigation mode, and your own s comes back", function()
+	sh("echo change >> a.txt")
+	open()
+	lua([[vim.keymap.set("n", "s", "<Cmd>let g:mine = 1<CR>", { buffer = vim.fn.bufnr("a.txt") })]])
+	select_line("files", "M a.txt")
+	go_to("right", 2)
+	press("s")
+	wait_for_git("git diff --name-only", "")
+	press("<Esc>")
+	press("q")
+	lua("vim.cmd.buffer('a.txt')")
+	press("s")
+	is_equal(lua("return vim.g.mine"), 1)
+	is_equal(lua("return vim.fn.maparg('s', 'x')"), "")
+end)
+
+-- Returns the text of the menu, or false if it isn't open.
+local function get_menu()
+	return lua([[
+		if vim.api.nvim_win_get_config(0).relative == "" then
+			return false -- nil would come back as vim.NIL, and that counts as true
+		end
+		return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+	]])
+end
+
+test("the menu of the diff", function()
+	commit("b.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9", "nine lines")
+	sh("sed -i.bak 's/3/three/;s/7/seven/' b.txt; rm b.txt.bak")
+	open()
+	select_line("files", "M b.txt")
+	go_to("right", 7)
+	press("?")
+	local menu = get_menu()
+	assert(menu and menu:find("^Diff\n  s ") and menu:find("V s", 1, true), menu)
+	for _, key in ipairs({ "q", "?", "<Esc>" }) do
+		press(key)
+		assert(not get_menu(), key .. " doesn't close it")
+		is_equal(lua("return vim.api.nvim_win_get_cursor(0)[1]"), 7)
+		press("?")
+	end
+	press("j<CR>") -- the one for a selection
+	assert(get_menu(), "it can't do this one")
+	press("s")
+	wait_for_git("git show :b.txt | tr '\\n' ' '", "1 2 3 4 5 6 seven 8 9")
+	press("gg?/Next<CR><CR>")
+	is_equal(lua("return vim.api.nvim_win_get_cursor(0)[1]"), 3)
+	press("?")
+	press("/Back<CR><CR>")
+	is_equal(lua("return vim.api.nvim_buf_get_name(0)"), "gitview://files")
+end)
+
+test("n and p in the diff, and text mode", function()
+	commit("b.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9", "nine lines")
+	sh("sed -i.bak 's/3/three/;s/7/seven/' b.txt; rm b.txt.bak")
+	open()
+	select_line("files", "M b.txt")
+	local function get_state()
+		return lua([[
+			local is_text = vim.wo.winbar:find("TEXT", 1, true) and "TEXT" or vim.wo.winbar:find("NAV", 1, true) and "NAV"
+			local name = vim.fs.basename(vim.api.nvim_buf_get_name(0))
+			return ("%s %s %d"):format(name, is_text, vim.api.nvim_win_get_cursor(0)[1])
+		]])
+	end
+	for _, side in ipairs({ "left", "right" }) do
+		go_to(side, 1)
+		local name = side == "left" and "b.txt (staged)" or "b.txt"
+		press("n")
+		is_equal(get_state(), name .. " NAV 3")
+		press("n")
+		is_equal(get_state(), name .. " NAV 7")
+		press("p")
+		is_equal(get_state(), name .. " NAV 3")
+	end
+
+	-- In text mode they're Neovim's own keys again.
+	press("i")
+	is_equal(get_state(), "b.txt TEXT 3")
+	press("yyp")
+	is_equal(get_state(), "b.txt TEXT 4")
+	press("inew <Esc>")
+	is_equal(lua("return vim.api.nvim_get_current_line()"), "new three")
+	press("uu<Esc>")
+	is_equal(get_state(), "b.txt NAV 3")
+	press("<Esc>")
+	assert(get_state():find("^files NAV"), get_state())
+
+	-- It's the same mode as in the lists.
+	press("i")
+	go_to("right", 1)
+	is_equal(get_state(), "b.txt TEXT 1")
+	press("<Esc><Esc>")
+	assert(get_state():find("^files NAV"), get_state())
+end)
+
+test("open the file from the list and the diff", function()
+	commit("b.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9", "nine lines")
+	commit("gone.txt", "gone", "gone")
+	sh("sed -i.bak '3d' b.txt; rm b.txt.bak; rm gone.txt; mkdir d; echo new > d/new.lua")
+	open()
+	local function get_place()
+		return lua([[
+			local is_ours = vim.api.nvim_get_current_tabpage() == require("custom.gitview.state").tab
+			local name = vim.fs.basename(vim.api.nvim_buf_get_name(0))
+			return ("%s %d %s"):format(name, vim.api.nvim_win_get_cursor(0)[1], is_ours and "gitview" or "elsewhere")
+		]])
+	end
+	local function go_back()
+		lua("vim.api.nvim_set_current_tabpage(require('custom.gitview.state').tab)")
+	end
+
+	select_line("files", "new.lua")
+	press("o")
+	is_equal(get_place(), "new.lua 1 elsewhere")
+	is_equal(lua("return vim.bo.filetype .. ' ' .. tostring(vim.bo.buflisted) .. ' ' .. vim.wo.winbar"), "lua true ")
+	is_equal(lua("return #vim.api.nvim_list_tabpages()"), 2) -- in the window you came from
+	is_equal(lua("return vim.fn.maparg('o', 'n')"), "")
+
+	go_back()
+	select_line("files", "M b.txt")
+	go_to("left", 7) -- that's line 6 of the file, without the 3
+	press("o")
+	is_equal(get_place(), "b.txt 6 elsewhere")
+	go_back()
+	go_to("right", 2)
+	press("o") -- it's open already
+	is_equal(get_place(), "b.txt 2 elsewhere")
+
+	go_back()
+	select_line("files", "gone.txt")
+	press("o")
+	assert(get_messages():find("doesn't exist anymore", 1, true), get_messages())
+	select_line("files", "d/")
+	press("o")
+	assert(get_messages():find("this is a directory", 1, true), get_messages())
+
+	-- Without another tabpage it makes one.
+	lua("vim.cmd('tabonly')")
+	select_line("files", "M b.txt")
+	press("o")
+	assert(get_place():find("^b.txt %d elsewhere"), get_place())
+	is_equal(lua("return tostring(vim.wo.diff) .. vim.wo.winbar"), "false")
+	go_back()
+	assert(lua("return vim.wo.winbar"):find("Unstaged") or lua("return vim.wo.diff"), "the layout is broken")
+
+	-- From a commit: the file as it is now, which is shorter.
+	select_line("commits", "nine lines")
+	go_to("right", 9)
+	press("o")
+	is_equal(get_place(), "b.txt 8 elsewhere")
+end)
+
+test("the menu for a conflict", function()
+	sh("git switch -qc other; echo o > a.txt; git commit -qam o; git switch -q main; echo m > a.txt; git commit -qam m; git merge other >/dev/null || true")
+	open()
+	select_line("files", "a.txt")
+	go_to("merged", 1)
+	press("?")
+	assert(get_menu():find("^Conflict\n  n "), get_menu())
+	press("q")
+	go_to("left", 1)
+	press("?")
+	assert(get_menu():find("^Conflict\n  dp"), get_menu())
+	press("dp")
+	vim.wait(200)
+	is_equal(sh("cat a.txt | head -1"), "<<<<<<< HEAD") -- not saved yet
+	is_equal(lua([[return vim.api.nvim_buf_get_lines(vim.fn.bufnr("a.txt"), 0, -1, false)]])[1], "o")
+end)
+
+test("s in the diff of a commit or deleted file says why not", function()
+	commit("b.txt", "b", "second")
+	sh("rm b.txt")
+	open()
+	select_line("files", "D b.txt")
+	go_to("left", 1)
+	press("s")
+	assert(get_messages():find("as a whole", 1, true), get_messages())
+	press("<Esc>")
+	select_line("commits", "second")
+	go_to("right", 1)
+	press("s")
+	assert(get_messages():find("part of a commit", 1, true), get_messages())
+end)
+
 test("commit, a cancelled message comes back", function()
 	sh("echo change >> a.txt; git add a.txt")
 	open()
@@ -184,10 +591,6 @@ local function edit_buffer(name, text)
 		local name, text = ...
 		vim.api.nvim_buf_set_lines(vim.fn.bufnr(name), 0, 0, false, { text })
 	]], name, text)
-end
-
-local function get_messages()
-	return lua([[return vim.fn.execute("messages")]])
 end
 
 test("discard also takes unsaved changes, undo brings them back", function()
@@ -280,6 +683,105 @@ test("discard says why it can't do a submodule", function()
 	press("d")
 	assert(get_messages():find("another repository", 1, true), get_messages())
 	is_equal(sh("cat sub/f"), "2")
+end)
+
+-- Selects the directory in one of the sections.
+local function select_directory(path, is_staged)
+	lua([[
+		local path, is_staged = ...
+		local list = require("custom.gitview.state").files
+		for line, item in pairs(list.items) do
+			if item.files and item.path == path and (item.files[1].staged or false) == is_staged then
+				vim.api.nvim_win_set_cursor(list.win, { line, 0 })
+			end
+		end
+	]], path, is_staged)
+	vim.wait(150)
+end
+
+test("discard an unstaged directory", function()
+	sh("mkdir d; for i in 1 2 3; do echo $i > d/$i; done; echo same > d/staged; git add .; git commit -qm d")
+	sh("echo x >> d/1; echo x >> d/2; rm d/3; mkdir -p 'd/new dir/deep'; echo n > 'd/new dir/deep/n'; echo n > d/n; echo keep >> a.txt; echo y >> d/staged; git add d/staged")
+	open()
+	select_line("files", "3") -- a deleted one
+	select_line("files", "1")
+	edit_buffer("d/1", "unsaved")
+	select_directory("d", false)
+	local before = sh("git status --short")
+	press("dn")
+	is_equal(sh("git status --short"), before)
+	press("dy")
+	wait_for_git("git status --short", "M a.txt\nM  d/staged")
+	is_equal(sh("ls d"), "1\n2\n3\nstaged")
+	is_equal(sh("cat d/1 d/staged a.txt"), "1\nsame\ny\na\nkeep")
+	assert(not lua("return vim.bo[vim.fn.bufnr('d/1')].modified"), "still unsaved")
+end)
+
+test("discard a staged directory", function()
+	sh("mkdir d other; echo 1 > d/1; printf '1\\n2\\n3\\n4\\n' > other/moved; echo 3 > d/3; git add .; git commit -qm d")
+	sh("echo x >> d/1; git mv other/moved d/moved; git rm -q d/3; echo n > d/n; echo keep >> a.txt; git add .; echo y >> d/1; echo u > d/untracked")
+	open()
+	select_directory("d", true)
+	press("dy")
+	wait_for_git("git status --short", "M  a.txt\n?? d/untracked")
+	is_equal(sh("ls d other"), "d:\n1\n3\nuntracked\n\nother:\nmoved")
+	is_equal(sh("cat d/1"), "1")
+end)
+
+test("discard a directory changes nothing if one file is a problem", function()
+	sh("mkdir d; echo 1 > d/1; git add .; git commit -qm d; echo x >> d/1; git init -q d/sub; echo 1 > d/sub/f")
+	open()
+	select_directory("d", false)
+	press("d")
+	assert(get_messages():find("d/sub/: this is another repository", 1, true), get_messages())
+	is_equal(sh("cat d/1"), "1\nx")
+end)
+
+test("discard a directory with very many new files", function()
+	sh("mkdir -p d/e; cd d/e; for i in $(seq 250); do echo $i > \"a file $i\"; done")
+	open()
+	select_directory("d/e", false)
+	press("dy")
+	wait_for_git("git status --short", "")
+	is_equal(sh("ls"), "a.txt")
+end)
+
+test("binary files aren't shown", function()
+	sh("printf 'PK\\003\\004\\000\\000' > old.zip; git add .; git commit -qm zip; printf 'PK\\003\\004\\000\\001' > old.zip; printf 'PK\\003\\004\\000\\002' > new.zip")
+	open()
+	local function get_right()
+		return lua([[return vim.api.nvim_buf_get_lines(require("custom.gitview.state").right.buf, 0, 1, false)[1] ]])
+	end
+	for _, name in ipairs({ "new.zip", "old.zip" }) do
+		select_line("files", name)
+		is_equal(get_right(), "This is a binary file")
+		is_equal(lua("return vim.fn.bufexists(vim.fn.getcwd() .. '/' .. ...)", name), 0)
+	end
+	press("s")
+	vim.wait(200)
+	is_equal(sh("git diff --cached --name-only"), "old.zip") -- you can still stage it
+	select_line("commits", "zip")
+	is_equal(get_right(), "This is a binary file")
+	select_line("commits", "Uncommitted")
+	select_line("files", "new.zip")
+	press("dy")
+	wait_for_git("git status --short", "M  old.zip")
+end)
+
+test("refreshes when you leave a floating terminal, or after :!", function()
+	open()
+	lua([[
+		local buf = vim.api.nvim_create_buf(false, true)
+		_G.float = vim.api.nvim_open_win(buf, true, { relative = "editor", row = 2, col = 2, width = 40, height = 5 })
+		vim.fn.jobstart({ "sh" }, { term = true })
+	]])
+	sh("echo change >> a.txt")
+	lua("vim.api.nvim_win_hide(_G.float)")
+	vim.wait(300)
+	assert(get_list("files"):find("M a.txt", 1, true), get_list("files"))
+	lua("vim.cmd('silent !echo new > n.txt')")
+	vim.wait(300)
+	assert(get_list("files"):find("? n.txt", 1, true), get_list("files"))
 end)
 
 test("offers to save files first", function()

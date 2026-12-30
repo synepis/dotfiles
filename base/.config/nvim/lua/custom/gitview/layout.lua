@@ -46,6 +46,9 @@ local function open_list(list, position, selected_id)
 	list.render()
 	if not lists.select_item(list, selected_id) then
 		lists.select_closest(list, false)
+		if list == state.files then
+			panes.select_first_file()
+		end
 	end
 
 	vim.api.nvim_create_autocmd("CursorMoved", {
@@ -106,6 +109,7 @@ function M.open_ui()
 	state.branch = git.get_current_branch()
 	state.commit = state.uncommitted
 	state.filters = {}
+	state.files.collapsed = {}
 
 	ensure_lists()
 	vim.api.nvim_set_current_win(state.files.win)
@@ -113,56 +117,11 @@ function M.open_ui()
 	windows.restore_sizes()
 end
 
--- Finds a window for a regular file outside our tabpage, or nil.
-local function find_window_elsewhere()
-	local tabs = vim.api.nvim_list_tabpages()
-	-- Start with the tabpage you were in before this one.
-	local previous_tab = tabs[vim.fn.tabpagenr("#")]
-	if previous_tab then
-		table.insert(tabs, 1, previous_tab)
-	end
-
-	for _, tab in ipairs(tabs) do
-		if tab ~= state.tab then
-			local wins = vim.api.nvim_tabpage_list_wins(tab)
-			table.insert(wins, 1, vim.api.nvim_tabpage_get_win(tab))
-			for _, win in ipairs(wins) do
-				local is_float = vim.api.nvim_win_get_config(win).relative ~= ""
-				local is_regular = vim.bo[vim.api.nvim_win_get_buf(win)].buftype == ""
-				if is_regular and not is_float and not vim.wo[win].winfixbuf then
-					return win
-				end
-			end
-		end
-	end
-end
-
 -- Takes the buffer that was opened in one of our windows and shows it in
 -- another tabpage, at the same position. Returns the window it's in now.
 local function move_elsewhere(our_win)
 	local buf = vim.api.nvim_win_get_buf(our_win)
-	local cursor = vim.api.nvim_win_get_cursor(our_win)
-
-	local win = find_window_elsewhere()
-	if win then
-		vim.api.nvim_win_call(win, function()
-			vim.cmd("normal! m'") -- so <C-o> goes back to where you were
-		end)
-		vim.api.nvim_win_set_buf(win, buf)
-	else
-		vim.api.nvim_set_current_win(our_win)
-		vim.cmd("tab split")
-		vim.cmd("diffoff")
-		vim.cmd("setlocal winbar<") -- the split copied our title
-		win = vim.api.nvim_get_current_win()
-		vim.api.nvim_set_current_tabpage(state.tab)
-	end
-
-	vim.api.nvim_win_set_cursor(win, cursor)
-	vim.api.nvim_win_call(win, function()
-		vim.cmd("normal! zvzz")
-	end)
-	return win
+	return windows.show_elsewhere(buf, vim.api.nvim_win_get_cursor(our_win))
 end
 
 function M.restore_layout()

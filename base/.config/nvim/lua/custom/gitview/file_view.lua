@@ -13,7 +13,23 @@ local conflicts = require("custom.gitview.conflicts")
 
 local M = {}
 
--- Staged version on the left, working file on the right.
+-- Returns whether this is the start of a file that isn't text. Git looks at the same thing: a
+-- zero byte in the first 8000. Text in UTF-16 has those too, Git also can't diff that.
+local function is_binary(text)
+	return text:sub(1, 8000):find("\0", 1, true) ~= nil
+end
+
+-- The same for a file on disk. Checks that before Neovim opens it, because its plugins for
+-- zip and gz files would show what's in there.
+local function is_binary_file(path)
+	local file = io.open(path, "rb")
+	local text = file and file:read(8000) or ""
+	if file then
+		file:close()
+	end
+	return is_binary(text)
+end
+
 -- Returns what to ask git.get_text() for the staged version of a file. By hash if we can,
 -- that doesn't need a new git process.
 local function get_staged_version(file)
@@ -21,10 +37,14 @@ local function get_staged_version(file)
 	return has_hash and file.staged_hash or ":0:" .. (file.old_path or file.path)
 end
 
+-- Staged version on the left, working file on the right.
 local function open_unstaged_diff(file)
 	local full_path = vim.fs.joinpath(state.root, file.path)
 	if vim.fn.isdirectory(full_path) == 1 then
 		diff.show_message(file, "This is a directory")
+		return
+	elseif is_binary_file(full_path) then
+		diff.show_message(file, "This is a binary file")
 		return
 	end
 
@@ -33,6 +53,9 @@ local function open_unstaged_diff(file)
 	local staged_text = file.status == "?" and "" or git.get_text(get_staged_version(file))
 	if not staged_text then
 		diff.show_message(file, "Git couldn't read this file")
+		return
+	elseif is_binary(staged_text) then
+		diff.show_message(file, "This was a binary file")
 		return
 	end
 
@@ -62,6 +85,9 @@ local function open_stored_diff(file, old_version, old_label, new_version, new_l
 	if not old_text or not new_text then
 		diff.show_message(file, "Git couldn't read this file")
 		return
+	elseif is_binary(old_text) or is_binary(new_text) then
+		diff.show_message(file, "This is a binary file")
+		return
 	end
 
 	local left = { path = old_path, label = old_label, text = old_text }
@@ -83,7 +109,11 @@ function M.show_file(file)
 		local old_version = id .. "^:" .. (file.old_path or file.path)
 		open_stored_diff(file, old_version, "before " .. label, id .. ":" .. file.path, label)
 	elseif file.conflicted then
-		conflicts.open_conflict(file)
+		if is_binary_file(vim.fs.joinpath(state.root, file.path)) then
+			diff.show_message(file, "This is a binary file, git can't merge those. Please resolve it in lazygit")
+		else
+			conflicts.open_conflict(file)
+		end
 	elseif file.staged then
 		open_stored_diff(file, file.head_hash, "HEAD", file.staged_hash, "staged")
 	else
@@ -143,6 +173,54 @@ function M.save_index_buffer(buf)
 		side.text = text -- it's already on screen, so a refresh can leave it alone
 		state.hooks.after_staging()
 	end
+end
+
+-- Finds the line to use for the change at the cursor. A deletion isn't on a line: Neovim
+-- counts it as part of the line below it. This also accepts the line above it. Returns nil
+-- if there's no change here.
+local function find_change()
+	local line = vim.fn.line(".")
+	if vim.fn.diff_hlID(line, 1) ~= 0 or vim.fn.diff_filler(line) > 0 then
+		return line
+	elseif vim.fn.diff_filler(line + 1) > 0 then
+		return math.min(line + 1, vim.fn.line("$")) -- it can also be below the last line
+	end
+end
+
+-- Stages the change at the cursor, or unstages it if you're looking at what's staged. It
+-- doesn't matter which side you're on. first and last are optional: with those it's only
+-- about these lines.
+function M.toggle_change(first, last)
+	local is_left = vim.api.nvim_get_current_win() == state.left.win
+	local pane, other = state.left, state.right
+	if not is_left then
+		pane, other = other, pane
+	end
+	local file = state.shown_file
+	if not file or not pane.side then
+		return
+	elseif file.commit_id then
+		util.warn("this file is part of a commit or stash")
+		return
+	end
+
+	-- One side is what's staged. It has to get the lines of the other side.
+	local staged = pane.side.on_change and pane or other.side.on_change and other
+	if not staged or not vim.bo[staged.buf].modifiable then
+		util.warn("this can only be staged as a whole, press s in the list")
+		return
+	end
+	if not first then
+		first = find_change()
+		if not first then
+			util.warn("there's no change here, n goes to the next one")
+			return
+		end
+		vim.api.nvim_win_set_cursor(0, { first, 0 })
+	end
+	-- Changing the staged side stages it, see save_index_buffer().
+	local command = staged == pane and "diffget" or "diffput"
+	vim.cmd((last and ("%d,%d"):format(first, last) or "") .. command)
 end
 
 return M

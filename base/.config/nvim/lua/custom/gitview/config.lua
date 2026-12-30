@@ -31,4 +31,7 @@ M.main_branches = { "main", "master" }
 M.commit_symbol = "●"
 M.merge_symbol = "○"
 
+M.open_symbol = "▼"
+M.collapsed_symbol = "▶"
+
 return M

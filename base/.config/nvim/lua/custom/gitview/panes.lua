@@ -7,6 +7,7 @@ local util = require("custom.gitview.util")
 local run = require("custom.gitview.run")
 local git = require("custom.gitview.git")
 local graph = require("custom.gitview.graph")
+local tree = require("custom.gitview.tree")
 local lists = require("custom.gitview.lists")
 local diff = require("custom.gitview.diff")
 local file_view = require("custom.gitview.file_view")
@@ -14,14 +15,12 @@ local file_view = require("custom.gitview.file_view")
 local M = {}
 
 function state.files.render()
+	state.files.all_files = {}
 	local function get_section(title, files)
-		local rows = {}
 		for _, file in ipairs(files) do
-			-- A newline is legal in a path, but not in a buffer line.
-			local path = file.path:gsub("\n", "\\n")
-			table.insert(rows, { text = file.status .. " " .. path, item = file })
+			state.files.all_files[file.id] = file
 		end
-		return { title = title, rows = rows }
+		return { title = title, rows = tree.build_rows(files, title, state.files.collapsed) }
 	end
 
 	local commit = state.commit
@@ -289,14 +288,8 @@ function state.branches.render()
 	lists.set_list(list, { { title = "Branches", rows = rows } })
 end
 
--- Shows the diff of the selected file, without moving into it.
-function M.show_selected_file()
-	local file = lists.get_selected(state.files)
-	if not file then
-		diff.clear_diff() -- the list is empty
-		return
-	end
-
+-- Shows the diff of a file, if it isn't shown already.
+local function show_file(file)
 	-- After a refresh all items are new. A commit never changes, so there the
 	-- same id is enough, but an uncommitted file may have changed.
 	local shown = state.shown_file
@@ -306,11 +299,87 @@ function M.show_selected_file()
 	end
 end
 
+-- Shows the diff of the selected file, without moving into it. For a directory that's the
+-- first file in it.
+function M.show_selected_file()
+	local item = lists.get_selected(state.files)
+	if item then
+		show_file(item.files and item.files[1] or item)
+	else
+		diff.clear_diff() -- the list is empty
+	end
+end
+
+-- Moves to the first file, past the directories above it. So <CR> and s do something with a
+-- file, unless you move to a directory yourself.
+function M.select_first_file()
+	local list = state.files
+	for line = 1, vim.api.nvim_buf_line_count(list.buf) do
+		local item = list.items[line]
+		if item and not item.files then
+			lists.select_item(list, item.id)
+			return
+		end
+	end
+end
+
+-- Selects a file. If it's in a collapsed directory, that's opened first.
+function M.reveal_file(id)
+	local list = state.files
+	local file = list.all_files[id]
+	if not file or lists.select_item(list, id) then
+		return
+	end
+	for _, item in pairs(list.items) do
+		if item.is_collapsed and vim.list_contains(item.files, file) then
+			M.toggle_directory(item)
+			return M.reveal_file(id) -- there can be another one in it
+		end
+	end
+end
+
+-- Collapses a directory, or opens it again.
+function M.toggle_directory(directory)
+	local list = state.files
+	for _, id in ipairs(directory.ids) do
+		list.collapsed[id] = nil
+	end
+	if not directory.is_collapsed then
+		list.collapsed[directory.id] = true
+	end
+	lists.keep_view(list, list.render)
+	lists.select_item(list, directory.id)
+end
+
+-- Returns what to select after the item on this line is gone, or nil if it was the only one
+-- in its section. That's the next file or collapsed directory, otherwise the one before it.
+-- Not an open directory: that can be gone as well, if this was the last file in it.
+function M.get_neighbour(line)
+	local items = state.files.items
+	local depth = items[line].files and items[line].depth
+	local is_inside = depth ~= nil
+	local i = line + 1
+	while items[i] do
+		is_inside = is_inside and items[i].depth > depth
+		if not is_inside and (not items[i].files or items[i].is_collapsed) then
+			return items[i]
+		end
+		i = i + 1
+	end
+	i = line - 1
+	while items[i] do
+		if not items[i].files or items[i].is_collapsed then
+			return items[i]
+		end
+		i = i - 1
+	end
+end
+
 -- If you've filtered on a file: selects that file in the list of files.
 function M.select_filtered_file()
-	for _, file in pairs(state.files.items) do
+	for id, file in pairs(state.files.all_files) do
 		if file.path == state.filters.file then
-			lists.select_item(state.files, file.id)
+			M.reveal_file(id)
 			return
 		end
 	end
@@ -330,6 +399,7 @@ end
 function M.show_commit()
 	if set_commit() then
 		lists.render_from_top(state.files)
+		M.select_first_file()
 		M.select_filtered_file()
 	end
 end
@@ -468,9 +538,13 @@ function M.preview_selected(list)
 	end, config.preview_delay_ms)
 end
 
--- <CR>: from a branch to its commits, to a commit's files, to a file's diff.
+-- <CR>: from a branch to its commits, to a commit's files, to a file's diff. On a directory
+-- it collapses that.
 function M.enter_selected(list)
-	if lists.get_selected(list) == state.load_more then
+	local selected = lists.get_selected(list)
+	if selected and selected.files then
+		M.toggle_directory(selected)
+	elseif selected == state.load_more then
 		-- The first new commit comes on this line.
 		if not lists.is_loading(list) then
 			set_commit_limit(state.commit_limit * 2)
@@ -500,10 +574,16 @@ local function refresh_diff()
 	end
 
 	-- You're working in the diff: update it, but never switch to another file.
-	local shown = state.shown_file
-	if shown and diff.is_diff_intact() and lists.select_item(state.files, shown.id) then
-		M.show_selected_file()
+	local file = state.shown_file and state.files.all_files[state.shown_file.id]
+	if not file or not diff.is_diff_intact() then
+		return
 	end
+	-- Unless you came from its directory, then stay there.
+	local selected = lists.get_selected(state.files)
+	if not (selected and selected.files and vim.list_contains(selected.files, file)) then
+		M.reveal_file(file.id)
+	end
+	show_file(file)
 end
 
 -- Reloads open files that were changed outside Neovim.

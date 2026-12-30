@@ -42,39 +42,67 @@ local function save_buffers(buffers)
 	return true
 end
 
--- Stages an unstaged file, unstages a staged one. For a file with conflicts,
--- staging tells git they're resolved.
+-- Runs a git command on some files. Returns its output, or nil if it failed.
+local function run_on_paths(args, paths)
+	if #paths <= 2 then
+		return run.git(vim.list_extend(vim.list_extend(args, { "--" }), paths))
+	end
+	-- There can be too many for a command, so git reads them from stdin.
+	vim.list_extend(args, { "--pathspec-from-file=-", "--pathspec-file-nul" })
+	return run.git(args, table.concat(paths, "\0"))
+end
+
+-- Stages an unstaged file, unstages a staged one. For a file with conflicts, staging tells
+-- git they're resolved. On a directory it does that for all files in it.
 function M.toggle_staged()
 	local list = state.files
-	local file, line = lists.get_selected(list)
-	if not file then
+	local item, line = lists.get_selected(list)
+	if not item then
 		return
 	end
-	if file.commit_id then
+	local files = item.files or { item }
+	local is_staged = files[1].staged -- the same for all, each section has its own tree
+	if files[1].commit_id then
 		util.warn("this file is part of a commit or stash")
 		return
 	end
 	-- Pick a neighbour already, saving can change the list.
-	local neighbour = list.items[line + 1] or list.items[line - 1]
-	if not file.staged and not save_buffers({ get_unsaved_buffer(file) }) then
-		return
+	local neighbour = panes.get_neighbour(line)
+	if not is_staged then
+		local unsaved = {}
+		for _, file in ipairs(files) do
+			table.insert(unsaved, get_unsaved_buffer(file))
+		end
+		if not save_buffers(unsaved) then
+			return
+		end
 	end
-	local problem = file.conflicted and conflicts.get_conflict_problem(file)
-	if problem then
-		util.warn(problem)
-		return
+
+	local paths = {}
+	for _, file in ipairs(files) do
+		local problem = file.conflicted and conflicts.get_conflict_problem(file)
+		if problem then
+			util.warn((item.files and file.path .. ": " or "") .. problem)
+			return
+		end
+		table.insert(paths, file.path)
+		if file.status == "R" then
+			table.insert(paths, file.old_path) -- a rename is a change to both paths
+		end
 	end
 
 	-- "add --all" also stages deletions, "reset" only touches the index.
-	local args = file.staged and { "reset", "--quiet", "--", file.path } or { "add", "--all", "--", file.path }
-	if file.status == "R" then
-		table.insert(args, file.old_path) -- a rename is a change to both paths
-	end
-	run.git(args)
+	local args = is_staged and { "reset", "--quiet" } or { "add", "--all" }
+	-- Each file and not just the directory, that could also have files with conflicts.
+	run_on_paths(args, paths)
 
 	-- Move on to the neighbour in the same list, or follow the file if it was the last.
 	lists.refresh_list(list)
-	lists.select_item(list, neighbour and neighbour.id or git.get_file_id(file.path, not file.staged))
+	if neighbour then
+		lists.select_item(list, neighbour.id)
+	else
+		panes.reveal_file(git.get_file_id(files[1].path, not is_staged))
+	end
 	-- Like when you move there yourself. So the lists change right away, and if you stage
 	-- several files in a row you don't have to wait for the diffs in between.
 	panes.preview_selected(list)
@@ -306,72 +334,127 @@ function M.amend()
 	end)
 end
 
--- Throws away the changes in the selected file. For a staged file also the unstaged ones, so
--- it's the same as in the last commit again.
+-- Returns why we can't discard the changes in a file, or nil if we can. unstaged is the list
+-- of all unstaged files if the file is staged, otherwise it's empty.
+local function get_discard_problem(file, unstaged)
+	if file.conflicted then
+		return "this file has conflicts, resolve them or abort the merge"
+	elseif file.is_submodule or vim.endswith(file.path, "/") then
+		return "this is another repository, please discard its changes in there"
+	end
+	for _, other in ipairs(unstaged) do
+		if other.status == "?" and (other.path == file.path or other.path == file.old_path) then
+			return "there's also a new file with this name, so unstage this one instead"
+		end
+	end
+end
+
+-- Removes the directories these files were in, if they're empty now. Git does that too for
+-- files it knows, but not for untracked ones.
+local function remove_empty_directories(paths)
+	for _, path in ipairs(paths) do
+		for directory in vim.fs.parents(path) do
+			-- This fails if there's still something in it.
+			if directory == "." or not vim.uv.fs_rmdir(vim.fs.joinpath(state.root, directory)) then
+				break
+			end
+		end
+	end
+end
+
+-- Asks if you want to discard the changes in an item, a file or a directory.
+local function confirm_discard(item, kind, new_count, has_unsaved)
+	local question = ("Discard the %s changes in %s?"):format(kind, item.path)
+	if item.files then
+		question = ("Discard the %s changes in %s/ (%d files)?"):format(kind, item.path, #item.files)
+		if new_count > 0 then
+			question = question .. ("\nThis deletes %d new file%s, not in any commit yet."):format(new_count, new_count == 1 and "" or "s")
+		end
+	elseif new_count > 0 then
+		question = ("Delete %s? It's not in any commit yet."):format(item.path)
+	elseif item.status == "R" then
+		question = ("Rename %s back to %s, and discard its changes?"):format(item.path, item.old_path)
+	end
+	if has_unsaved then
+		question = question .. "\nThere are also changes that you haven't saved, you'd lose those too."
+	end
+	return util.confirm(question)
+end
+
+-- Throws away the changes in the selected file, or in all files in the selected directory.
+-- For staged files also the unstaged ones, so they're the same as in the last commit again.
 function M.discard()
 	local list = state.files
-	local file, line = lists.get_selected(list)
-	if not is_uncommitted_shown() or not file then
+	local item, line = lists.get_selected(list)
+	if not is_uncommitted_shown() or not item then
 		return
-	elseif file.conflicted then
-		util.warn("this file has conflicts, resolve them or abort the merge")
-		return
-	elseif file.is_submodule or vim.endswith(file.path, "/") then
-		util.warn("this is another repository, please discard its changes in there")
-		return
-	elseif file.staged and warn_unfinished() then
+	end
+	local files = item.files or { item }
+	local is_staged = files[1].staged -- the same for all, each section has its own tree
+	if is_staged and warn_unfinished() then
 		return -- it would throw away what you're merging, without a conflict to tell you
 	end
 
-	local other -- the same file in the unstaged list
-	for _, unstaged in ipairs(file.staged and git.get_files() or {}) do
-		other = unstaged.path == file.path and unstaged or other
-		if unstaged.status == "?" and (unstaged.path == file.path or unstaged.path == file.old_path) then
-			util.warn("there's also a new file with this name, so unstage this one instead")
-			return
-		end
+	local unstaged = is_staged and git.get_files() or {}
+	local is_unstaged = {} -- path -> true
+	for _, file in ipairs(unstaged) do
+		is_unstaged[file.path] = true
 	end
 
 	-- A new file gets deleted, others go back to the old version. For a rename it's both:
 	-- the new name is deleted and the old one comes back. "A" is also "git add -N".
-	local is_new = file.status:match("[?AC]")
-	local path_to_delete = (is_new or file.status == "R") and file.path
-	local path_to_restore = not is_new and (file.old_path or file.path)
-
-	local unsaved_buf = get_unsaved_buffer(file)
-	local kind = file.staged and (other and "staged and unstaged" or "staged") or "unstaged"
-	local question = ("Discard the %s changes in %s?"):format(kind, file.path)
-	if is_new then
-		question = ("Delete %s? It's not in any commit yet."):format(file.path)
-	elseif path_to_delete then
-		question = ("Rename %s back to %s, and discard its changes?"):format(file.path, file.old_path)
+	local untracked, to_delete, to_restore, unsaved_buffers = {}, {}, {}, {}
+	local new_count, kind = 0, is_staged and "staged" or "unstaged"
+	for _, file in ipairs(files) do
+		local problem = get_discard_problem(file, unstaged)
+		if problem then
+			util.warn((item.files and file.path .. ": " or "") .. problem)
+			return
+		end
+		local is_new = file.status:match("[?AC]")
+		if file.status == "?" then
+			table.insert(untracked, file.path)
+		elseif is_new or file.status == "R" then
+			table.insert(to_delete, file.path)
+		end
+		if is_new then
+			new_count = new_count + 1
+		else
+			table.insert(to_restore, file.old_path or file.path)
+		end
+		if is_unstaged[file.path] then
+			kind = "staged and unstaged"
+		end
+		table.insert(unsaved_buffers, get_unsaved_buffer(file))
 	end
-	if unsaved_buf then
-		question = question .. "\nIt also has changes that you haven't saved, you'd lose those too."
-	end
-	if not util.confirm(question) then
+	if not confirm_discard(item, kind, new_count, #unsaved_buffers > 0) then
 		return
 	end
 
 	local ok = true
-	if path_to_delete then
-		local command = file.status == "?" and "clean" or "rm"
-		ok = run.git({ command, "--force", "--quiet", "--", path_to_delete })
+	-- "git clean" can't read the paths from stdin, so not too many at once.
+	for i = 1, #untracked, 100 do
+		local command = { "clean", "--force", "--quiet", "--" }
+		ok = ok and run.git(vim.list_extend(command, untracked, i, math.min(i + 99, #untracked)))
 	end
-	if ok and path_to_restore then
-		local from = file.staged and { "--source=HEAD", "--staged", "--worktree" } or { "--worktree" }
-		ok = run.git(vim.list_extend(vim.list_extend({ "restore" }, from), { "--", path_to_restore }))
+	remove_empty_directories(untracked)
+	if ok and #to_delete > 0 then
+		ok = run_on_paths({ "rm", "--force", "--quiet" }, to_delete)
 	end
-	if ok and unsaved_buf then
-		if vim.uv.fs_stat(vim.api.nvim_buf_get_name(unsaved_buf)) then
-			vim.api.nvim_buf_call(unsaved_buf, function()
+	if ok and #to_restore > 0 then
+		local from = is_staged and { "--source=HEAD", "--staged", "--worktree" } or { "--worktree" }
+		ok = run_on_paths(vim.list_extend({ "restore" }, from), to_restore)
+	end
+	for _, buf in ipairs(ok and unsaved_buffers or {}) do
+		if vim.uv.fs_stat(vim.api.nvim_buf_get_name(buf)) then
+			vim.api.nvim_buf_call(buf, function()
 				vim.cmd("silent edit!")
 			end)
 		else
-			vim.bo[unsaved_buf].modified = false -- there's nothing left to save it to
+			vim.bo[buf].modified = false -- there's nothing left to save it to
 		end
 	end
-	local neighbour = list.items[line + 1] or list.items[line - 1]
+	local neighbour = panes.get_neighbour(line)
 	lists.select_item(list, neighbour and neighbour.id)
 	panes.refresh()
 end
@@ -494,7 +577,7 @@ local function go_to_conflicts()
 	end
 	state.filters = {} -- they can hide your uncommitted changes
 	panes.refresh({ to_current_branch = true })
-	lists.select_item(state.files, conflicts[1].id)
+	panes.reveal_file(conflicts[1].id)
 	vim.api.nvim_set_current_win(state.files.win)
 	panes.show_selected(state.files)
 	util.warn(("%d file%s with conflicts"):format(#conflicts, #conflicts == 1 and "" or "s"))

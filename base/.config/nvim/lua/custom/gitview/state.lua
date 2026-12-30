@@ -17,7 +17,10 @@ local state = {
 	--   items      line number -> file, commit or branch on that line
 	--   sections   see lists.set_list()
 	--   last_line  where the cursor was before it last moved
-	files = { name = "files", items = {}, last_line = 1 },
+	-- And files has:
+	--   all_files     id -> file, also those in collapsed directories
+	--   collapsed     the ids of collapsed directories, as keys. See tree.lua.
+	files = { name = "files", items = {}, all_files = {}, collapsed = {}, last_line = 1 },
 	-- These two have tabs, so they also have:
 	--   tabs, tab     the names of the tabs, and which one is open
 	--   hides_tabs    true if the tabs don't apply to what's in the list
@@ -58,7 +61,7 @@ local state = {
 	-- a refresh or layout.restore_layout() shouldn't come in between.
 	is_changing_windows = false,
 	running = nil, -- the git command that's running now, see actions.run_in_background()
-	pane_keys = nil, -- { buf = ..., replaced = {...} }, see keys.update_pane_keys()
+	pane_keys = nil, -- { buf = ..., keys = {...} }, see keys.update_pane_keys()
 	branch = nil, -- whose commits are listed, nil if there are no branches yet
 	commit = nil, -- whose files are listed, can be uncommitted or no_commit
 	filters = {}, -- which commits to show: key of a filter_field -> what you typed

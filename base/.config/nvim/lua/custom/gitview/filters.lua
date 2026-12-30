@@ -35,7 +35,7 @@ function M.with_filter(key, value)
 	return filters
 end
 
--- Shows the commits that changed the selected file.
+-- Shows the commits that changed the selected file, or anything in the selected directory.
 function M.show_history()
 	local file = lists.get_selected(state.files)
 	if file then

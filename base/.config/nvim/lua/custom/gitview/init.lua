@@ -7,13 +7,14 @@
 --   run        running git, and work in the background
 --   git        what we ask git, and reading the answers
 --   graph      works out the graph of commits
+--   tree       puts files in a tree of directories
 --   lists      what the three lists have in common
 --   diff       shows versions of a file next to each other
 --   conflicts  the view for a file with conflicts
 --   file_view  picks the right diff for a file, stages parts of it
 --   panes      what's in the lists, how they depend on each other, and refreshing
 --   filters    shows only some of the commits
---   windows    sizes, and closing
+--   windows    sizes, closing, and opening files elsewhere
 --   actions    commit, push, stash and so on
 --   keys       keys, the menu and the modes
 --   layout     opens the windows and protects them
@@ -174,11 +175,21 @@ function M.setup()
 		"FocusGained", -- you came back from another window
 		"VimResume", -- you came back with fg
 		"TermClose", -- a program in a Neovim terminal exited
+		"ShellCmdPost", -- you ran something with :!
 		"TabEnter", -- you came back from another tabpage
 	}, {
 		group = group,
 		callback = function()
 			vim.schedule(layout.auto_refresh)
+		end,
+	})
+	-- You leave a Neovim terminal, or hide it. The shell in it goes on, so there's no TermClose.
+	vim.api.nvim_create_autocmd("BufLeave", {
+		group = group,
+		callback = function(args)
+			if vim.bo[args.buf].buftype == "terminal" then
+				vim.schedule(layout.auto_refresh)
+			end
 		end,
 	})
 end

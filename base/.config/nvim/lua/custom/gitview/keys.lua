@@ -1,20 +1,18 @@
 -- The keys, the menu that shows them, and the two modes.
 --
--- The lists have two modes. In navigation mode, single keys do things. In text mode
--- they're normal buffers, for moving around in the text and copying from it.
---   i        navigation -> text mode, and back
---   <Esc>    text -> navigation mode
---
--- The diff always has normal keys, except:
---   <Esc>    back to the list you came from
---   q        closes the view, only in navigation mode
+-- There are two modes, for the lists and the diff together. In navigation mode, single keys
+-- do things. In text mode they're normal buffers, for moving around in the text, copying
+-- from it, and editing the diff.
+--   i        navigation -> text mode. In the lists it also goes back, in the diff it's
+--            Neovim's own "insert" then.
+--   <Esc>    text -> navigation mode. In the navigation mode of the diff: back to the list.
 
-local config = require("custom.gitview.config")
 local state = require("custom.gitview.state")
 local util = require("custom.gitview.util")
 local git = require("custom.gitview.git")
 local lists = require("custom.gitview.lists")
 local diff = require("custom.gitview.diff")
+local file_view = require("custom.gitview.file_view")
 local panes = require("custom.gitview.panes")
 local filters = require("custom.gitview.filters")
 local windows = require("custom.gitview.windows")
@@ -81,14 +79,15 @@ end
 local function get_keys(list)
 	local own = {
 		files = {
-			{ keys = { "s", "<Space>" }, desc = "Stage or unstage the file", command = "git add / git reset", run = actions.toggle_staged },
+			{ keys = { "s" }, desc = "Stage or unstage the file or directory", command = "git add / git reset", run = actions.toggle_staged },
 			{ keys = { "a" }, desc = "Stage all files, or unstage all", command = "git add --all", run = actions.toggle_all_staged },
 			{ keys = { "c" }, desc = "Commit what's staged, or finish a merge", command = "git commit", run = actions.commit },
 			{ keys = { "A" }, desc = "Amend the last commit", command = "git commit --amend", run = actions.amend },
-			{ keys = { "d" }, desc = "Discard the changes in the file", command = "git restore / git clean", run = actions.discard },
+			{ keys = { "d" }, desc = "Discard the changes in the file or directory", command = "git restore / git clean", run = actions.discard },
 			{ keys = { "S" }, desc = "Stash all changes", command = "git stash push", run = actions.stash },
 			{ keys = { "M" }, desc = "Abort the merge or revert", command = "git merge --abort", run = actions.abort_merge },
 			{ keys = { "H" }, desc = "Filter the commits on this file", run = filters.show_history },
+			{ keys = { "o" }, desc = "Open the file in another tabpage", run = windows.open_file },
 		},
 		commits = {
 			{ keys = { "u" }, desc = "Undo the last commit, keep its changes", command = "git reset --soft HEAD~1", run = actions.undo_commit },
@@ -97,12 +96,12 @@ local function get_keys(list)
 			{ keys = { "r" }, desc = "Revert the commit", command = "git revert", run = actions.revert_commit },
 			{ keys = { "n" }, desc = "New branch from this commit", command = "git switch --create", run = actions.create_branch_from_commit },
 			{ keys = { "<Tab>" }, desc = "Show one branch or the graph", run = switch_commits_tab },
-			{ keys = { "s", "<Space>" }, desc = "Apply the stash", command = "git stash apply", run = actions.apply_stash, is_for_stash = true },
+			{ keys = { "s" }, desc = "Apply the stash", command = "git stash apply", run = actions.apply_stash, is_for_stash = true },
 			{ keys = { "p" }, desc = "Pop: apply it, then drop it", command = "git stash pop", run = actions.pop_stash, is_for_stash = true },
 			{ keys = { "d" }, desc = "Drop the stash", command = "git stash drop", run = actions.drop_stash, is_for_stash = true },
 		},
 		branches = {
-			{ keys = { "s", "<Space>" }, desc = "Switch to the branch", command = "git switch", run = actions.switch_branch },
+			{ keys = { "s" }, desc = "Switch to the branch", command = "git switch", run = actions.switch_branch },
 			{ keys = { "n" }, desc = "New branch from this one", command = "git switch --create", run = actions.create_branch_from_branch },
 			{ keys = { "m" }, desc = "Merge it into the branch you're on", command = "git merge", run = actions.merge_branch },
 			{ keys = { "d" }, desc = "Delete the branch", command = "git branch --delete", run = actions.delete_branch },
@@ -129,7 +128,7 @@ local function get_keys(list)
 		},
 		{
 			keys = { "<CR>" },
-			desc = "Go to its commits, files or diff",
+			desc = "Go to its commits, files or diff, or collapse",
 			run = function()
 				panes.enter_selected(list)
 			end,
@@ -163,15 +162,20 @@ local function get_keys(list)
 	return own[list.name], common
 end
 
--- Opens the menu with all keys of a list. The list's own keys also work in there.
-function M.open_help(list)
-	local own, common = get_keys(list)
+-- Opens a menu with keys, and goes back to win when it closes. Each section is
+-- { title = "...", entries = {...} }, see get_keys() for the entries. The keys of the first
+-- section also work in the menu.
+local function open_menu(win_to_return_to, sections)
 	local lines, entries, headings, commands = {}, {}, {}, {}
-	local function add_section(title, section)
-		table.insert(lines, title)
+	for i, section in ipairs(sections) do
+		if i > 1 then
+			table.insert(lines, "")
+		end
+		table.insert(lines, section.title)
 		table.insert(headings, #lines)
-		for _, entry in ipairs(section) do
-			local text = ("  %-12s %-42s"):format(table.concat(entry.keys, " "), entry.desc)
+		for _, entry in ipairs(section.entries) do
+			local keys = table.concat(entry.keys, " ")
+			local text = ("  %-12s %-42s"):format(entry.mode == "x" and "V " .. keys or keys, entry.desc)
 			if entry.command then
 				table.insert(commands, { line = #lines, col = #text })
 				text = text .. entry.command
@@ -180,13 +184,6 @@ function M.open_help(list)
 			entries[#lines] = entry
 		end
 	end
-	local has_stashes = list == state.commits and state.branch == state.stashes
-	own = vim.tbl_filter(function(entry)
-		return (entry.is_for_stash or false) == has_stashes
-	end, own)
-	add_section(has_stashes and "Stashes" or list.name:gsub("^%l", string.upper), own)
-	table.insert(lines, "")
-	add_section("All lists", common)
 
 	local buf = vim.api.nvim_create_buf(false, true)
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -207,29 +204,47 @@ function M.open_help(list)
 
 	local function close()
 		vim.api.nvim_win_close(win, true)
-		vim.api.nvim_set_current_win(list.win)
+		vim.api.nvim_set_current_win(win_to_return_to)
+	end
+	-- Not for keys that need a selection, there isn't one in the menu.
+	local function run_entry(entry)
+		if entry.mode ~= "x" then
+			close()
+			entry.run()
+		end
 	end
 	local function map(key, action)
 		vim.keymap.set("n", key, action, { buffer = buf, nowait = true })
 	end
-	for _, entry in ipairs(own) do
-		for _, key in ipairs(entry.keys) do
+	for _, entry in ipairs(sections[1].entries) do
+		for _, key in ipairs(entry.mode ~= "x" and entry.keys or {}) do
 			map(key, function()
-				close()
-				entry.run()
+				run_entry(entry)
 			end)
 		end
 	end
 	map("<CR>", function()
 		local entry = entries[vim.api.nvim_win_get_cursor(win)[1]]
 		if entry then
-			close()
-			entry.run()
+			run_entry(entry)
 		end
 	end)
 	for _, key in ipairs({ "q", "?", "<Esc>" }) do
 		map(key, close)
 	end
+end
+
+-- Opens the menu of a list.
+function M.open_help(list)
+	local own, common = get_keys(list)
+	local has_stashes = list == state.commits and state.branch == state.stashes
+	own = vim.tbl_filter(function(entry)
+		return (entry.is_for_stash or false) == has_stashes
+	end, own)
+	open_menu(list.win, {
+		{ title = has_stashes and "Stashes" or list.name:gsub("^%l", string.upper), entries = own },
+		{ title = "All lists", entries = common },
+	})
 end
 
 -- Sets the keys of a list for the current mode.
@@ -241,9 +256,7 @@ function M.update_keys(list)
 				pcall(vim.keymap.del, "n", key, { buffer = list.buf })
 			else
 				-- nowait: don't wait for longer mappings that start with the same key.
-				local options = { buffer = list.buf, desc = entry.desc }
-				options.nowait = key ~= "<Space>" or config.is_space_instant
-				vim.keymap.set("n", key, entry.run, options)
+				vim.keymap.set("n", key, entry.run, { buffer = list.buf, desc = entry.desc, nowait = true })
 			end
 		end
 	end
@@ -270,17 +283,74 @@ local function get_current_pane()
 	end
 end
 
+-- Returns the keys of a diff pane, like get_keys(), but these can also have:
+--   mode        "x" if it's for a selection, otherwise it's for normal mode
+--   is_builtin  true if the key already works without this, then it's only for the menu.
+--               Remove it if you change the key.
+local function get_pane_keys(pane)
+	local function go_back()
+		vim.api.nvim_set_current_win(state.active_list.win)
+	end
+	local function set_mode(is_text_mode)
+		return function()
+			M.set_text_mode(is_text_mode)
+		end
+	end
+	if state.is_text_mode then
+		return { { keys = { "<Esc>" }, desc = "Back to navigation mode", run = set_mode(false) } }
+	end
+
+	local function press(key)
+		return function()
+			vim.cmd.normal(key)
+		end
+	end
+	local function toggle_selected()
+		local first, last = vim.fn.line("v"), vim.fn.line(".")
+		vim.cmd("normal! \27") -- <Esc>, ends the selection
+		file_view.toggle_change(math.min(first, last), math.max(first, last))
+	end
+	local keys = {}
+	if not state.merged.side then
+		local function toggle_change()
+			file_view.toggle_change()
+		end
+		table.insert(keys, { keys = { "s" }, desc = "Stage or unstage this change", run = toggle_change })
+		table.insert(keys, { keys = { "s" }, mode = "x", desc = "Stage or unstage the selected lines", run = toggle_selected })
+	elseif pane ~= state.merged then
+		-- See conflicts.open_conflict().
+		table.insert(keys, { keys = { "dp" }, desc = "Take this side of the conflict", run = press("dp"), is_builtin = true })
+	end
+	vim.list_extend(keys, {
+		{ keys = { "n" }, desc = "Next change", run = press("]c") },
+		{ keys = { "p" }, desc = "Previous change", run = press("[c") },
+		{ keys = { "o" }, desc = "Open the file in another tabpage", run = windows.open_file },
+		{ keys = { "<Esc>" }, desc = "Back to the list", run = go_back },
+		{ keys = { "i" }, desc = "Text mode, <Esc> goes back", run = set_mode(true) },
+		{
+			keys = { "?" },
+			desc = "This menu",
+			run = function()
+				local title = state.merged.side and "Conflict" or "Diff"
+				open_menu(pane.win, { { title = title, entries = get_pane_keys(pane) } })
+			end,
+		},
+		{ keys = { "q" }, desc = "Close", run = windows.close_ui },
+	})
+	return keys
+end
+
 -- Gives the diff pane you're in its extra keys, and removes them from the one you
 -- left. We can't just leave them there: one of the panes shows your real file, and
 -- in your other tabpages that should have its normal keys.
 local function update_pane_keys()
 	local old = state.pane_keys
 	if old and vim.api.nvim_buf_is_valid(old.buf) then
-		for key, replaced in pairs(old.replaced) do
-			pcall(vim.keymap.del, "n", key, { buffer = old.buf })
-			if replaced.buffer == 1 then -- the buffer had its own mapping for this key
+		for _, mapped in ipairs(old.keys) do
+			pcall(vim.keymap.del, mapped.mode, mapped.key, { buffer = old.buf })
+			if mapped.replaced.buffer == 1 then -- the buffer had its own mapping for this key
 				vim.api.nvim_buf_call(old.buf, function()
-					vim.fn.mapset("n", false, replaced)
+					vim.fn.mapset(mapped.mode, false, mapped.replaced)
 				end)
 			end
 		end
@@ -291,17 +361,14 @@ local function update_pane_keys()
 	if not pane then
 		return
 	end
-	local function go_back()
-		vim.api.nvim_set_current_win(state.active_list.win)
-	end
-	local keys = { ["<Esc>"] = { go_back, "Back to the list" } }
-	if not state.is_text_mode then
-		keys.q = { windows.close_ui, "Close" }
-	end
-	state.pane_keys = { buf = pane.buf, replaced = {} }
-	for key, entry in pairs(keys) do
-		state.pane_keys.replaced[key] = vim.fn.maparg(key, "n", false, true)
-		vim.keymap.set("n", key, entry[1], { buffer = pane.buf, desc = entry[2], nowait = true })
+	state.pane_keys = { buf = pane.buf, keys = {} }
+	for _, entry in ipairs(get_pane_keys(pane)) do
+		local mode = entry.mode or "n"
+		for _, key in ipairs(entry.is_builtin and {} or entry.keys) do
+			local replaced = vim.fn.maparg(key, mode, false, true)
+			table.insert(state.pane_keys.keys, { mode = mode, key = key, replaced = replaced })
+			vim.keymap.set(mode, key, entry.run, { buffer = pane.buf, desc = entry.desc, nowait = true })
+		end
 	end
 end
 
@@ -328,6 +395,7 @@ function M.set_text_mode(is_text_mode)
 		end
 		lists.highlight_selected(list)
 	end
+	M.update_panes()
 end
 
 return M
