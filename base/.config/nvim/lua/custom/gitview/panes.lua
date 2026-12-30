@@ -739,4 +739,15 @@ function M.refresh(options)
 	refresh_diff()
 end
 
+-- Goes back to what you're working on, wherever you've been looking around: the branch you're
+-- on, your uncommitted changes, and the first file in there.
+function M.go_to_current()
+	state.filters = {} -- they can hide your uncommitted changes
+	M.refresh({ to_current_branch = true })
+	vim.api.nvim_set_current_win(state.files.win)
+	M.select_first_file()
+	lists.scroll_to_top(state.files)
+	M.show_selected(state.files)
+end
+
 return M

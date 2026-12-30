@@ -135,6 +135,7 @@ local function get_keys(list)
 				panes.enter_selected(list)
 			end,
 		},
+		{ keys = { "." }, desc = "Back to the current branch and changes", run = panes.go_to_current },
 		{ keys = { "f" }, desc = "Filter the commits", run = filters.open_filters },
 		{
 			keys = { "<BS>" },

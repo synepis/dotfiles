@@ -1000,6 +1000,59 @@ test("check out a commit, and go back", function()
 	is_equal(sh("cat a.txt"), "c")
 end)
 
+test("back to the current branch and changes", function()
+	commit("b.txt", "b", "second")
+	sh("git branch other HEAD~1; git switch -q other; echo o > o.txt; git add .; git commit -qm 'on other'; git switch -q main")
+	sh("echo stashed >> b.txt; git stash -q; mkdir d; echo 1 > d/1; echo staged >> b.txt; git add b.txt; echo x >> a.txt")
+	open()
+	local function check()
+		press(".")
+		is_equal(lua([[
+			local state = require("custom.gitview.state")
+			local file = state.files.items[vim.api.nvim_win_get_cursor(0)[1] ]
+			local is_in_files = vim.api.nvim_get_current_win() == state.files.win
+			return ("%s %s %s %s %s"):format(is_in_files, state.branch.name, state.commit.id, file.id, state.shown_file.id)
+		]]), "true main uncommitted unstaged:d/1 unstaged:d/1")
+		vim.wait(200) -- a preview that comes later shouldn't change it
+		is_equal(get_shown_file(), "d/1")
+		local branches = get_list("branches")
+		assert(branches:find("* main", 1, true), branches)
+	end
+	select_line("branches", "other")
+	select_line("commits", "on other")
+	select_line("files", "o.txt")
+	check()
+	select_line("branches", "Stashes")
+	select_line("commits", "WIP")
+	check()
+	select_line("commits", "first") -- in the graph
+	press("<Tab>")
+	press("G")
+	check()
+	press("ll<Tab>") -- the branches of the remote, there are none
+	check()
+	select_line("files", "a.txt")
+	press("H")
+	check()
+	assert(lua("return next(require('custom.gitview.state').filters) == nil"), "there's still a filter")
+	assert(get_list("commits"):find("second", 1, true), get_list("commits"))
+
+	-- Also right after moving, before the preview.
+	press("lj")
+	vim.rpcrequest(child, "nvim_input", "j.")
+	vim.wait(300)
+	is_equal(get_shown_file(), "d/1")
+end)
+
+test("back to the current changes, without any changes", function()
+	commit("b.txt", "b", "second")
+	open()
+	select_line("commits", "first")
+	press(".")
+	is_equal(lua("return require('custom.gitview.state').commit.id"), "uncommitted")
+	is_equal(get_shown_file(), "")
+end)
+
 test("warns before you leave commits that aren't on a branch", function()
 	commit("a.txt", "b", "second")
 	sh("git switch -q --detach HEAD~1; echo new > n.txt; git add .; git commit -qm lost")
