@@ -784,6 +784,71 @@ test("refreshes when you leave a floating terminal, or after :!", function()
 	assert(get_list("files"):find("? n.txt", 1, true), get_list("files"))
 end)
 
+test("a file with staged and unstaged changes", function()
+	sh("mkdir d")
+	commit("d/b.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9", "nine lines")
+	sh("echo x >> a.txt; sed -i.bak 's/3/three/' d/b.txt; git add d; sed -i.bak 's/7/seven/' d/b.txt; rm d/*.bak; git reset -q -- 'd/*.bak'")
+	open()
+	-- What's at the right edge, and which lines have a colour.
+	local function get_marks()
+		return lua([[
+			local list = require("custom.gitview.state").files
+			local namespace = vim.api.nvim_get_namespaces().gitview_selection
+			local marks = {}
+			for line, item in pairs(list.items) do
+				if item.twin_id then
+					local colour = vim.api.nvim_buf_get_extmarks(list.buf, namespace, { line - 1, 0 }, { line - 1, -1 }, { details = true })[1]
+					marks[item.staged and 2 or 1] = item.path .. " " .. list.right_texts[line] .. " " .. (colour and colour[4].line_hl_group or "-")
+				end
+			end
+			return table.concat(marks, "\n")
+		]])
+	end
+	local function get_place()
+		return lua([[
+			local state = require("custom.gitview.state")
+			local item = state.files.items[vim.api.nvim_win_get_cursor(state.files.win)[1] ]
+			local win = vim.api.nvim_get_current_win()
+			local name = ({ [state.files.win] = "list", [state.left.win] = "left", [state.right.win] = "right" })[win]
+			return ("%s %s %s %s %d"):format(name, item.staged and "staged" or "unstaged", state.left.side.label, state.right.side.label, vim.api.nvim_win_get_cursor(win)[1])
+		]])
+	end
+
+	select_line("files", "a.txt")
+	is_equal(get_marks(), "d/b.txt ↓ staged -\nd/b.txt ↑ unstaged -")
+	press("<Tab>")
+	assert(get_messages():find("no staged changes", 1, true), get_messages())
+	select_line("files", "M b.txt")
+	is_equal(get_marks(), "d/b.txt ↓ staged GitviewActive\nd/b.txt ↑ unstaged GitviewSelected")
+
+	-- In the list, also into a collapsed directory.
+	select_directory("d", true)
+	press("<CR>")
+	select_directory("d", false)
+	press("j<Tab>")
+	assert(get_place():find("^list staged HEAD staged"), get_place())
+	is_equal(get_marks(), "d/b.txt ↓ staged GitviewSelected\nd/b.txt ↑ unstaged GitviewActive")
+	press("<Tab>")
+	assert(get_place():find("^list unstaged staged working"), get_place())
+
+	-- In the diff.
+	go_to("right", 7)
+	is_equal(get_marks(), "d/b.txt ↓ staged GitviewSelected\nd/b.txt ↑ unstaged -")
+	press("<Tab>")
+	is_equal(get_place(), "right staged HEAD staged 7")
+	press("<Tab>")
+	is_equal(get_place(), "right unstaged staged working 7")
+	press("s") -- the last one, so now it's only staged
+	wait_for_git("git diff --name-only", "a.txt")
+	is_equal(get_marks(), "")
+	press("<Tab>")
+	is_equal(get_place(), "right staged HEAD staged 7")
+	press("<Tab>")
+	assert(get_messages():find("no unstaged changes", 1, true), get_messages())
+	press("<Esc>")
+	assert(get_place():find("^list staged HEAD staged"), get_place())
+end)
+
 test("offers to save files first", function()
 	sh("git branch other; echo change >> a.txt; echo b > b.txt")
 	open()

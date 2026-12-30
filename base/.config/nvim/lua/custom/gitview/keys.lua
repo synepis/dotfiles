@@ -88,6 +88,7 @@ local function get_keys(list)
 			{ keys = { "M" }, desc = "Abort the merge or revert", command = "git merge --abort", run = actions.abort_merge },
 			{ keys = { "H" }, desc = "Filter the commits on this file", run = filters.show_history },
 			{ keys = { "o" }, desc = "Open the file in another tabpage", run = windows.open_file },
+			{ keys = { "<Tab>" }, desc = "Go to its staged or unstaged changes", run = panes.jump_to_twin },
 		},
 		commits = {
 			{ keys = { "u" }, desc = "Undo the last commit, keep its changes", command = "git reset --soft HEAD~1", run = actions.undo_commit },
@@ -317,6 +318,7 @@ local function get_pane_keys(pane)
 		end
 		table.insert(keys, { keys = { "s" }, desc = "Stage or unstage this change", run = toggle_change })
 		table.insert(keys, { keys = { "s" }, mode = "x", desc = "Stage or unstage the selected lines", run = toggle_selected })
+		table.insert(keys, { keys = { "<Tab>" }, desc = "Go to its staged or unstaged changes", run = panes.jump_to_twin })
 	elseif pane ~= state.merged then
 		-- See conflicts.open_conflict().
 		table.insert(keys, { keys = { "dp" }, desc = "Take this side of the conflict", run = press("dp"), is_builtin = true })

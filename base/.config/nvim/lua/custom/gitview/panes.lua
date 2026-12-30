@@ -14,6 +14,22 @@ local file_view = require("custom.gitview.file_view")
 
 local M = {}
 
+-- Marks the files that have both staged and unstaged changes. Each gets the id of the other,
+-- its twin.
+local function link_twins(unstaged, staged)
+	local staged_files = {}
+	for _, file in ipairs(staged) do
+		staged_files[file.path] = file
+	end
+	for _, file in ipairs(unstaged) do
+		local twin = staged_files[file.path]
+		if twin then
+			file.twin_id, twin.twin_id = twin.id, file.id
+			file.right_text, twin.right_text = "↓ staged", "↑ unstaged"
+		end
+	end
+end
+
 function state.files.render()
 	state.files.all_files = {}
 	local function get_section(title, files)
@@ -54,6 +70,7 @@ function state.files.render()
 		return
 	end
 	local unstaged, staged, conflicts = git.get_files()
+	link_twins(unstaged, staged)
 	local sections = { get_section("Unstaged", unstaged), get_section("Staged", staged) }
 	if #conflicts > 0 then
 		table.insert(sections, 1, get_section("Conflicts", conflicts))
@@ -335,6 +352,39 @@ function M.reveal_file(id)
 			M.toggle_directory(item)
 			return M.reveal_file(id) -- there can be another one in it
 		end
+	end
+end
+
+-- Goes from the unstaged changes of a file to the staged ones, or back. In the diff you stay
+-- in the diff, at about the same line.
+function M.jump_to_twin()
+	local list, is_in_list = state.files, lists.get_current_list() ~= nil
+	local file = state.shown_file
+	if is_in_list then
+		file = lists.get_selected(list)
+	end
+	if not file then
+		return
+	elseif file.files then
+		util.warn("this is a directory, select a file")
+		return
+	elseif file.commit_id then
+		util.warn("this file is part of a commit or stash")
+		return
+	end
+	-- Not twin_id: if you've just staged the last change in the diff, that's still empty.
+	local twin = list.all_files[git.get_file_id(file.path, not file.staged)]
+	if not twin then
+		util.notify(file.staged and "this file has no unstaged changes" or "this file has no staged changes")
+		return
+	end
+
+	local line = vim.api.nvim_win_get_cursor(0)[1]
+	M.reveal_file(twin.id)
+	show_file(twin)
+	if not is_in_list then
+		vim.api.nvim_win_set_cursor(0, { math.min(line, vim.api.nvim_buf_line_count(0)), 0 })
+		vim.cmd("normal! zvzz")
 	end
 end
 

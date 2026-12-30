@@ -99,7 +99,7 @@ function M.build_rows(files, scope, collapsed)
 			table.insert(files_inside, file)
 			if not is_hidden then
 				local text = ("  "):rep(depth) .. "  " .. file.status .. " " .. to_line(file.path:sub(#path + 1))
-				table.insert(rows, { text = text, item = file })
+				table.insert(rows, { text = text, item = file, right_text = file.right_text })
 			end
 		end
 		return files_inside

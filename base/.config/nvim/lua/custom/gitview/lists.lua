@@ -202,6 +202,15 @@ function M.highlight_selected(list)
 		local group = list == M.get_current_list() and "GitviewActive" or "GitviewSelected"
 		vim.api.nvim_buf_set_extmark(list.buf, selection_namespace, line - 1, 0, { line_hl_group = group })
 	end
+	-- Also the same file in the other section. Not while you're in the diff: with the same
+	-- colour for both you couldn't see which one it's from.
+	if item and item.twin_id and list == M.get_current_list() then
+		for twin_line, other in pairs(list.items) do
+			if other.id == item.twin_id then
+				vim.api.nvim_buf_set_extmark(list.buf, selection_namespace, twin_line - 1, 0, { line_hl_group = "GitviewSelected" })
+			end
+		end
+	end
 	update_titles(list)
 end
 
