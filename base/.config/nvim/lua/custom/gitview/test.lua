@@ -186,6 +186,25 @@ test("files are in a tree", function()
 	is_equal(get_shown_file(), "lua/custom/git/one.lua") -- the first file in it
 end)
 
+test("the status of a file has a colour", function()
+	commit("gone", "gone", "second")
+	commit("moved", "1\n2\n3\n4", "third")
+	sh("mkdir d; echo 1 > d/added; git add d; git mv moved renamed; rm gone; echo x >> a.txt; echo 1 > new")
+	open()
+	is_equal(lua([[
+		local list = require("custom.gitview.state").files
+		local found = {}
+		for line = 1, vim.api.nvim_buf_line_count(list.buf) do
+			for first, last, group in (list.highlights[line] or ""):gmatch("(%d+),(%d+),(%w+);") do
+				-- + 2 for the indent, see draw_highlights()
+				local text = vim.api.nvim_buf_get_lines(list.buf, line - 1, line, false)[1]:sub(first + 3, last + 2)
+				table.insert(found, text .. " " .. group:gsub("Gitview", ""))
+			end
+		end
+		return table.concat(found, ", ")
+	]]), "M Changed, D Deleted, ? Added, A Added, R Renamed")
+end)
+
 test("collapse and open a directory", function()
 	make_tree()
 	open()

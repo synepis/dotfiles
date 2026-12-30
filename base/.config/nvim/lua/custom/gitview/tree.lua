@@ -10,6 +10,16 @@ local config = require("custom.gitview.config")
 
 local M = {}
 
+-- The colours of the status letters. Any other letter, like for conflicts, is red.
+local status_highlights = {
+	A = "GitviewAdded",
+	["?"] = "GitviewAdded",
+	M = "GitviewChanged",
+	T = "GitviewChanged", -- now it's a link instead of a file, for example
+	R = "GitviewRenamed",
+	C = "GitviewRenamed",
+}
+
 local function new_node()
 	return { directories = {}, files = {} } -- directories is name -> node
 end
@@ -98,8 +108,14 @@ function M.build_rows(files, scope, collapsed)
 			file.depth = depth
 			table.insert(files_inside, file)
 			if not is_hidden then
-				local text = ("  "):rep(depth) .. "  " .. file.status .. " " .. to_line(file.path:sub(#path + 1))
-				table.insert(rows, { text = text, item = file, right_text = file.right_text })
+				local indent = ("  "):rep(depth) .. "  "
+				local group = status_highlights[file.status] or "GitviewDeleted"
+				table.insert(rows, {
+					text = indent .. file.status .. " " .. to_line(file.path:sub(#path + 1)),
+					highlights = ("%d,%d,%s;"):format(#indent, #indent + #file.status, group),
+					item = file,
+					right_text = file.right_text,
+				})
 			end
 		end
 		return files_inside

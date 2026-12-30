@@ -14,9 +14,9 @@ local max_commits = 300
 -- What's in front of a commit in the list, and its colour.
 M.kinds = {
 	same = { symbol = "=", highlight = "GitviewDimmed" },
-	changed = { symbol = "!", highlight = "DiagnosticWarn" },
-	gone = { symbol = "-", highlight = "DiagnosticError" },
-	new = { symbol = "+", highlight = "DiagnosticOk" },
+	changed = { symbol = "!", highlight = "GitviewChanged" },
+	gone = { symbol = "-", highlight = "GitviewDeleted" },
+	new = { symbol = "+", highlight = "GitviewAdded" },
 }
 
 -- Returns how many commits a version has that aren't in base.
