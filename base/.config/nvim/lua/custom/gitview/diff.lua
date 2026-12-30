@@ -177,6 +177,55 @@ local function show_side(win, side)
 	return buf
 end
 
+-- Puts all panes at the top. Otherwise a window with your real file starts where you last were
+-- in it, and the others don't. What's the same is folded, so you see the first change there.
+local function go_to_top()
+	for _, pane in ipairs(M.get_panes()) do
+		if util.is_open(pane.win) then
+			vim.api.nvim_win_call(pane.win, function()
+				-- If the other version starts with extra lines, there's a gap above the first line.
+				local gap = math.min(vim.fn.diff_filler(1), vim.api.nvim_win_get_height(pane.win) - 1)
+				vim.fn.winrestview({ lnum = 1, col = 0, topline = 1, topfill = gap })
+			end)
+		end
+	end
+end
+
+-- Scrolls the other panes to the same place as this one. The same line numbers aren't enough:
+-- there can be more lines above it in one version than in the other. Neovim can work that
+-- out, but it only does it after a normal command in a window that you've just switched to. So
+-- this gives it one, first in a list and then in the diff. <Esc> does nothing.
+local function align_panes(main_win)
+	local old_scrollopt = vim.o.scrollopt
+	vim.o.scrollopt = "ver,jump"
+	for _, win in ipairs({ state.files.win, main_win }) do
+		if util.is_open(win) then
+			vim.api.nvim_win_call(win, function()
+				vim.cmd("silent! normal! \27")
+			end)
+		end
+	end
+	vim.o.scrollopt = old_scrollopt
+
+	-- It gets one case wrong: lines were added at the very top, so the other version has a gap
+	-- before its first line. Then we work out how much of that gap is still in view.
+	local rows_above = vim.api.nvim_win_call(main_win, function()
+		local view, gap = vim.fn.winsaveview(), vim.fn.diff_filler(1)
+		return view.topline == 1 and gap - view.topfill or gap + view.topline - 1
+	end)
+	for _, pane in ipairs(M.get_panes()) do
+		if util.is_open(pane.win) and pane.win ~= main_win then
+			vim.api.nvim_win_call(pane.win, function()
+				local gap = vim.fn.diff_filler(1) - rows_above
+				if gap > 0 then
+					local height = vim.api.nvim_win_get_height(pane.win)
+					vim.fn.winrestview({ lnum = 1, topline = 1, topfill = math.min(gap, height - 1) })
+				end
+			end)
+		end
+	end
+end
+
 -- Shows sides next to each other: { left = ..., right = ..., merged = ... },
 -- merged is optional. A side that's already shown is left alone, so a refresh
 -- doesn't disturb the file you're editing.
@@ -214,25 +263,24 @@ local function replace_sides(sides, is_diff)
 		return
 	end
 
-	if main_changed then
-		for name in pairs(sides) do
+	for name in pairs(sides) do
+		if main_changed or vim.list_contains(changed, name) then
 			vim.api.nvim_win_call(state[name].win, vim.cmd.diffthis)
 		end
+	end
+	if main_changed then
+		go_to_top()
 		return
 	end
+
 	local main_win = state[main_name].win
-	local main_view = vim.api.nvim_win_call(main_win, vim.fn.winsaveview)
 	for _, name in ipairs(changed) do
-		-- A new side has closed folds and starts at the top, so match it to the
-		-- main pane again.
+		-- A new side has closed folds, so make them the same as in the main pane again.
 		local win = state[name].win
-		vim.api.nvim_win_call(win, vim.cmd.diffthis)
 		vim.wo[win][0].foldlevel = vim.wo[main_win].foldlevel
 		vim.wo[win][0].foldenable = vim.wo[main_win].foldenable
-		vim.api.nvim_win_call(win, function()
-			vim.fn.winrestview({ lnum = main_view.lnum, topline = main_view.topline })
-		end)
 	end
+	align_panes(main_win)
 end
 
 function M.show_sides(sides, is_diff)

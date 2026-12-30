@@ -333,6 +333,81 @@ local function go_to(side, line)
 	]], side, line)
 end
 
+test("both sides of the diff start at the top", function()
+	local function get_lines(first, last, text)
+		local lines = {}
+		for i = first, last do
+			table.insert(lines, (text or "line ") .. i)
+		end
+		return lines
+	end
+	local numbers = get_lines(1, 300)
+	local versions = {
+		deleted = vim.list_extend(get_lines(1, 100), get_lines(200, 300)),
+		added = vim.list_extend(vim.list_extend(get_lines(1, 100), get_lines(1, 90, "added ")), get_lines(101, 300)),
+		top = vim.list_extend(get_lines(1, 80, "added "), numbers),
+	}
+	for name in pairs(versions) do
+		vim.fn.writefile(numbers, vim.fs.joinpath(repo, name))
+	end
+	sh("git add .; git commit -qm files")
+	for name, lines in pairs(versions) do
+		vim.fn.writefile(lines, vim.fs.joinpath(repo, name))
+	end
+	open()
+
+	-- What's on each row of the screen has to be the same, or a gap on one side.
+	local function check(name)
+		select_line("files", "M " .. name)
+		is_equal(lua([[
+			vim.cmd("redraw")
+			local state = require("custom.gitview.state")
+			local function get_row(win, row)
+				local position, text = vim.api.nvim_win_get_position(win), ""
+				for col = 1, 25 do
+					text = text .. vim.fn.screenstring(position[1] + row, position[2] + col)
+				end
+				return vim.trim(text)
+			end
+			-- Without the last row: if a gap is larger than the window, there's still a line there.
+			for row = 2, vim.api.nvim_win_get_height(state.left.win) - 1 do
+				local left, right = get_row(state.left.win, row), get_row(state.right.win, row)
+				-- A gap on one side is fine, but only next to a line that was added or deleted.
+				local is_gap = left:find("^%-%-%-") and right:find("^added") or right:find("^%-%-%-") and left:find("^line")
+				if left ~= right and not is_gap then
+					return ("%s: %s | %s"):format(row, left, right)
+				end
+			end
+			local function get_top(win)
+				local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
+				return ("line %d, cursor %d"):format(view.topline, view.lnum)
+			end
+			return get_top(state.left.win) .. " | " .. get_top(state.right.win)
+		]]), "line 1, cursor 1 | line 1, cursor 1")
+	end
+	for _ = 1, 2 do
+		for name in vim.spairs(versions) do
+			check(name)
+		end
+		for name in vim.spairs(versions) do -- the second time you've been in there
+			select_line("files", "M " .. name)
+			go_to("right", 150)
+			press("zz<Esc>")
+		end
+	end
+	-- The preview doesn't change where you were in your own window.
+	lua([[
+		vim.api.nvim_set_current_tabpage(vim.api.nvim_list_tabpages()[1])
+		vim.cmd("edit added | normal! 170G")
+		vim.cmd("edit a.txt")
+		require("custom.gitview").toggle_ui()
+	]])
+	select_line("files", "M deleted")
+	select_line("files", "M added")
+	press("o")
+	is_equal(lua("return vim.fs.basename(vim.api.nvim_buf_get_name(0)) .. vim.api.nvim_win_get_cursor(0)[1]"), "added170")
+end)
+
 -- Each: what sed changes in the lines 1 to 9, where the cursor is, the keys, what's staged then.
 for _, case in ipairs({
 	{ "s/3/three/;s/7/seven/", "right", 3, "s", "1 2 three 4 5 6 7 8 9" },
