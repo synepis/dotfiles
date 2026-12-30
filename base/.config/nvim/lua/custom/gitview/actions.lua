@@ -511,6 +511,24 @@ local function get_selected_branch()
 	util.warn("select a branch first")
 end
 
+-- If you're not on a branch, commits you've made there aren't on any branch either, and git
+-- deletes them after a while. So this asks before you go to target, a branch or commit.
+-- Returns whether you can go.
+local function confirm_leaving(target)
+	local current = git.get_current_branch()
+	if not current or current.id ~= "HEAD" then
+		return true
+	end
+	local args = { "rev-list", "--count", "HEAD", "--not", target, "--branches", "--tags", "--remotes" }
+	local count = tonumber(run.git(args)) or 0
+	if count == 0 then
+		return true
+	end
+	local question = count == 1 and "The last commit here isn't on any branch, and is hard to find again if you leave." or
+		("The last %d commits here aren't on any branch, and are hard to find again if you leave."):format(count)
+	return util.confirm(question .. "\nTo keep them, make a branch first: n on the last commit. Leave anyway?")
+end
+
 function M.switch_branch()
 	local branch = get_selected_branch()
 	if not branch then
@@ -518,7 +536,7 @@ function M.switch_branch()
 	elseif branch.is_current then
 		util.warn("you're already on this branch")
 		return
-	elseif not save_all_buffers() then
+	elseif not confirm_leaving(branch.id) or not save_all_buffers() then
 		return
 	end
 
@@ -549,7 +567,7 @@ end
 local function create_branch(from_name, from_id)
 	vim.ui.input({ prompt = ("New branch from %s: "):format(from_name) }, function(name)
 		name = vim.trim(name or "")
-		if name == "" or not save_all_buffers() then
+		if name == "" or not confirm_leaving(from_id) or not save_all_buffers() then
 			return
 		end
 		-- No tracking: otherwise a branch from origin/main would pull from that.
@@ -706,6 +724,28 @@ local function get_selected_commit()
 		return commit
 	end
 	util.warn("select a commit first")
+end
+
+-- Puts the files back to how they were at a commit. You're not on a branch then, git calls
+-- that a detached HEAD. Switching to a branch brings you back.
+function M.checkout_commit()
+	local commit = get_selected_commit()
+	if not commit then
+		return
+	elseif commit.hash == vim.trim(run.git({ "rev-parse", "HEAD" }) or "") then
+		util.warn("you're already on this commit")
+		return
+	end
+	local question = ('Check out %s "%s"?\nYou won\'t be on a branch then, until you switch to one.'):format(commit.id, commit.subject)
+	if not util.confirm(question) or not confirm_leaving(commit.hash) or not save_all_buffers() then
+		return
+	end
+	run_in_background({ "switch", "--quiet", "--detach", commit.hash }, {
+		list = state.commits,
+		label = "checking out…",
+		message = ("checked out %s, s on a branch brings you back"):format(commit.id),
+		to_current_branch = true,
+	})
 end
 
 -- Takes back the last commit, its changes are staged again.

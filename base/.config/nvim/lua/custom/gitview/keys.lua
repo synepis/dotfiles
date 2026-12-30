@@ -91,6 +91,7 @@ local function get_keys(list)
 			{ keys = { "<Tab>" }, desc = "Go to its staged or unstaged changes", run = panes.jump_to_twin },
 		},
 		commits = {
+			{ keys = { "s" }, desc = "Check out the commit", command = "git switch --detach", run = actions.checkout_commit },
 			{ keys = { "u" }, desc = "Undo the last commit, keep its changes", command = "git reset --soft HEAD~1", run = actions.undo_commit },
 			{ keys = { "F" }, desc = "Fixup: add what's staged to this commit", command = "git commit --fixup", run = actions.fix_commit },
 			{ keys = { "e" }, desc = "Edit the message of the commit", run = actions.reword_commit },
@@ -235,12 +236,18 @@ local function open_menu(win_to_return_to, sections)
 	end
 end
 
+-- Returns whether an entry is for what's in the list now: the commits list can have stashes.
+local function is_for_shown(list, entry)
+	local has_stashes = list == state.commits and state.branch == state.stashes
+	return (entry.is_for_stash or false) == has_stashes
+end
+
 -- Opens the menu of a list.
 function M.open_help(list)
 	local own, common = get_keys(list)
 	local has_stashes = list == state.commits and state.branch == state.stashes
 	own = vim.tbl_filter(function(entry)
-		return (entry.is_for_stash or false) == has_stashes
+		return is_for_shown(list, entry)
 	end, own)
 	open_menu(list.win, {
 		{ title = has_stashes and "Stashes" or list.name:gsub("^%l", string.upper), entries = own },
@@ -251,13 +258,27 @@ end
 -- Sets the keys of a list for the current mode.
 function M.update_keys(list)
 	local own, common = get_keys(list)
-	for _, entry in ipairs(vim.list_extend(own, common)) do
+	local entries = vim.list_extend(own, common)
+	-- A key can be there twice, for a commit and for a stash. Then it depends on what's in the
+	-- list when you press it.
+	local function run_key(key)
+		local found
+		for _, entry in ipairs(entries) do
+			if vim.list_contains(entry.keys, key) and (not found or is_for_shown(list, entry)) then
+				found = entry
+			end
+		end
+		found.run()
+	end
+	for _, entry in ipairs(entries) do
 		for _, key in ipairs(entry.keys) do
 			if state.is_text_mode then
 				pcall(vim.keymap.del, "n", key, { buffer = list.buf })
 			else
 				-- nowait: don't wait for longer mappings that start with the same key.
-				vim.keymap.set("n", key, entry.run, { buffer = list.buf, desc = entry.desc, nowait = true })
+				vim.keymap.set("n", key, function()
+					run_key(key)
+				end, { buffer = list.buf, desc = entry.desc, nowait = true })
 			end
 		end
 	end
