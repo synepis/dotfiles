@@ -62,7 +62,8 @@ local function open_list(list, position, selected_id)
 end
 
 -- Opens the lists that aren't open: files at the top, then commits, then branches.
-local function ensure_lists()
+-- file_id is what to select in the list of files if there's no diff open.
+local function ensure_lists(file_id)
 	local files, commits, branches = state.files, state.commits, state.branches
 	if not util.is_open(files.win) then
 		local position = { split = "left", win = -1, width = state.lists_width }
@@ -71,7 +72,7 @@ local function ensure_lists()
 				position = { split = "above", win = below.win }
 			end
 		end
-		open_list(files, position, state.shown_file and state.shown_file.id)
+		open_list(files, position, state.shown_file and state.shown_file.id or file_id)
 	end
 
 	if not commits.height then
@@ -88,12 +89,70 @@ local function ensure_lists()
 	end
 end
 
-function M.open_ui()
+-- Everything as if you've never opened the view: your uncommitted changes on the branch
+-- you're on.
+local function reset_state()
+	state.branches.tab, state.branches.selected_ids = "local", {}
+	state.commits.tab = "branch"
+	state.commit_limit = config.first_commit_limit
+	state.branch = git.get_current_branch()
+	state.commit = state.uncommitted
+	state.filters = {}
+	run.cancel_task(state.comparison and state.comparison.task)
+	state.marked, state.comparison = nil, nil
+	state.files.collapsed = {}
+	state.active_list = state.files
+end
+
+-- Returns whether you can go on where you were. Not if the branch you were looking at is
+-- gone, or if you've switched to another one since: then you're working on something else.
+local function can_resume(place)
+	local old = state.branch
+	if not place or place.root ~= state.root or not old then
+		return false
+	elseif old == state.stashes then
+		return #git.get_stashes() > 0
+	elseif old == state.comparison then
+		return true
+	end
+	for _, branch in ipairs(git.get_branches(state.branches.tab)) do
+		if branch.id == old.id then
+			state.branch = branch -- it can have new commits
+			return branch.is_current == old.is_current
+		end
+	end
+	return false
+end
+
+-- Goes back to where you were, after the lists were opened.
+local function go_to_place(place)
+	panes.select_commit(state.commit.id)
+	-- With very many commits it may still have to load. Then the files are right already.
+	if not lists.is_loading(state.commits) then
+		panes.show_commit()
+	end
+	vim.api.nvim_set_current_win(state.active_list.win)
+	panes.show_selected_file()
+
+	local pane = place.pane and state[place.pane]
+	if pane and util.is_open(pane.win) and state.shown_file and state.shown_file.id == place.shown_id then
+		vim.api.nvim_set_current_win(pane.win)
+		local line = math.min(place.cursor[1], vim.api.nvim_buf_line_count(pane.buf))
+		vim.api.nvim_win_set_cursor(pane.win, { line, place.cursor[2] })
+		vim.cmd("normal! zvzz")
+	end
+end
+
+-- Opens the view where you were when you closed it. With is_fresh it starts at your
+-- uncommitted changes.
+function M.open_ui(is_fresh)
 	state.root = vim.fs.root(0, ".git")
 	if not state.root then
 		util.warn("not in a git repository")
 		return
 	end
+	local place = not is_fresh and can_resume(state.place) and state.place or nil
+	state.place = nil
 
 	state.foldmethod = vim.wo.foldmethod
 	-- "tab split" reuses the current buffer, "tabnew" would create an empty one.
@@ -104,19 +163,17 @@ function M.open_ui()
 	state.left.side, state.right.side, state.merged.side = nil, nil, nil
 	state.shown_file, state.conflict_view = nil, nil
 	state.is_text_mode = false
-	state.branches.tab, state.branches.selected_ids = "local", {}
-	state.commits.tab = "branch"
-	state.commit_limit = config.first_commit_limit
-	state.branch = git.get_current_branch()
-	state.commit = state.uncommitted
-	state.filters = {}
-	run.cancel_task(state.comparison and state.comparison.task)
-	state.marked, state.comparison = nil, nil
-	state.files.collapsed = {}
+	if not place then
+		reset_state()
+	end
 
-	ensure_lists()
+	ensure_lists(place and place.file_id)
 	vim.api.nvim_set_current_win(state.files.win)
-	panes.show_selected(state.files)
+	if place then
+		go_to_place(place)
+	else
+		panes.show_selected(state.files)
+	end
 	windows.restore_sizes()
 end
 

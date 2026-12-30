@@ -55,6 +55,13 @@ local state = {
 		selected_ids = {},
 	},
 	active_list = nil, -- the list you were in last
+	-- Where you were when you closed the view, for when you open it again. The rest is still
+	-- in here then, like the branch and the filters. It has:
+	--   root             of which repository
+	--   file_id          what's selected in the list of files
+	--   shown_id         the file in the diff
+	--   pane, cursor     "left", "right" or "merged" if you were in the diff
+	place = nil,
 	is_text_mode = false, -- see keys.lua
 	commit_draft = nil, -- a commit message you didn't use yet
 	-- True while the diff is being replaced. Neovim can ask you something halfway, and then

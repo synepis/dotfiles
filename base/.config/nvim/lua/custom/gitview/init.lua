@@ -82,7 +82,7 @@ function M.file_history()
 		end
 	end
 	if not state.tab or not vim.api.nvim_tabpage_is_valid(state.tab) then
-		layout.open_ui()
+		layout.open_ui(true) -- not with the filters you had before
 	end
 	filters.set_filters(filters.with_filter("file", path))
 	vim.api.nvim_set_current_win(state.commits.win)

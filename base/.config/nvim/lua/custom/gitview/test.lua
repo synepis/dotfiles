@@ -1193,6 +1193,104 @@ test("a tweak that conflicts is compared as it is", function()
 	is_equal(get_shown_file(), "a.txt")
 end)
 
+test("opens again where you were", function()
+	commit("b.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9", "second")
+	sh("git switch -qc feature; mkdir d; echo 1 > d/1; sed -i.bak 's/8/eight/' b.txt; rm b.txt.bak; git add .; git commit -qm 'on feature'; git commit -q --allow-empty -m newest; git switch -q main; echo x >> a.txt; echo n > n.txt")
+	open()
+	local function reopen(command)
+		lua("require('custom.gitview').toggle_ui()") -- from the diff it goes to the list first
+		if lua("return require('custom.gitview.state').tab ~= nil") then
+			press("q")
+		end
+		assert(lua("return require('custom.gitview.state').tab == nil"), "it's still open")
+		sh(command or "true")
+		lua("require('custom.gitview').toggle_ui()")
+		vim.wait(300)
+	end
+	local function get_place()
+		return get_selection() .. " | " .. lua([[
+			local state, win = require("custom.gitview.state"), vim.api.nvim_get_current_win()
+			for _, name in ipairs({ "files", "commits", "branches", "left", "right" }) do
+				if state[name].win == win then
+					return name .. " " .. vim.api.nvim_win_get_cursor(win)[1]
+				end
+			end
+		]])
+	end
+
+	-- Each list, on another branch and an older commit.
+	select_line("branches", "feature")
+	select_line("commits", "on feature")
+	local commit_id = sh("git rev-parse --short feature~1")
+	for list, text in vim.spairs({ branches = "feature", commits = "on feature", files = "b.txt" }) do
+		select_line(list, text)
+		local before = get_place()
+		reopen()
+		is_equal(get_place(), before)
+		is_equal(lua("return require('custom.gitview.state').commit.id"), commit_id)
+	end
+
+	-- In the diff, with q in there.
+	select_line("files", "b.txt")
+	go_to("left", 8)
+	local before = get_place()
+	press("q")
+	lua("require('custom.gitview').toggle_ui()")
+	vim.wait(300)
+	is_equal(get_place(), before)
+	press("<Esc>")
+
+	-- A collapsed directory, a filter, the graph and a comparison.
+	select_line("files", "d/")
+	press("<CR>")
+	reopen()
+	assert(get_list("files"):find("▶ d/ (1)", 1, true), get_list("files"))
+	select_line("commits", "on feature")
+	press("<Tab>")
+	select_line("commits", "second")
+	before = get_place()
+	reopen()
+	is_equal(get_place(), before)
+	assert(get_list("commits"):find("●", 1, true), get_list("commits"))
+	compare("main", "feature")
+	select_line("commits", "newest")
+	before = get_place()
+	reopen()
+	is_equal(get_place(), before)
+	assert(get_list("commits"):find("\n2 new\n"), get_list("commits"))
+
+	-- The commit was replaced, so it's at another one. And the branch is gone.
+	select_line("branches", "    feature")
+	press("<Tab>") -- it was the graph
+	press("<Tab>")
+	reopen("git branch -qD feature")
+	is_equal(lua("return require('custom.gitview.state').branch.name"), "main")
+	is_equal(get_messages():find("fatal"), nil)
+
+	-- You've switched to another branch, so start there.
+	select_line("commits", "first")
+	reopen("git switch -qc elsewhere")
+	assert(vim.startswith(get_selection(), "elsewhere | uncommitted |"), get_selection())
+end)
+
+test("opens with new changes, and the history of a file starts without old filters", function()
+	commit("b.txt", "b", "second")
+	sh("echo x >> a.txt")
+	open()
+	select_line("files", "a.txt")
+	press("q")
+	sh("git commit -qam third; echo y >> b.txt; echo z >> a.txt")
+	lua("require('custom.gitview').toggle_ui()")
+	vim.wait(300)
+	is_equal(get_selection(), "main | uncommitted | a.txt | staged - working")
+	assert(get_list("files"):find("b.txt", 1, true) and get_list("commits"):find("third", 1, true), get_list("commits"))
+	lua("require('custom.gitview.filters').set_filters({ author = 'nobody' })")
+	press("q")
+	lua("require('custom.gitview').file_history()")
+	vim.wait(300)
+	is_equal(lua("return vim.inspect(require('custom.gitview.state').filters):gsub('%s+', ' ')"), '{ file = "a.txt" }')
+end)
+
 test("compare two commits with the same files", function()
 	commit("b.txt", "b", "second")
 	sh("git branch other; git commit -q --amend -m 'other message'")

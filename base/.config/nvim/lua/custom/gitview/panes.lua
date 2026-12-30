@@ -183,12 +183,18 @@ end
 
 function state.commits.render()
 	local list, branch = state.commits, state.branch
-	list.when_loaded = nil
 	list.hides_tabs = branch ~= nil and branch.is_special
+	if list.hides_tabs then
+		list.when_loaded = nil
+	end
 	if branch and branch == state.comparison then
 		list.shown = nil
 		local old, new = branch.old, branch.new
-		local notes = { ("old: %s (%s)"):format(old.name, old.hash:sub(1, 8)), ("new: %s (%s)"):format(new.name, new.hash:sub(1, 8)) }
+		local function describe(version)
+			local is_commit = vim.startswith(version.hash, version.name) -- then that's enough
+			return is_commit and version.name or ("%s (%s)"):format(version.name, version.hash:sub(1, 8))
+		end
+		local notes = { "old: " .. describe(old), "new: " .. describe(new) }
 		-- The comparison is also the first thing in its own list.
 		local rows = { { text = "All differences", item = branch } }
 		for _, match in ipairs(branch.matches or {}) do
@@ -231,6 +237,7 @@ function state.commits.render()
 	if shown and vim.deep_equal(description, shown.description) then
 		return
 	end
+	list.when_loaded = nil -- that was for another list
 
 	-- Stop loading what nobody will look at anymore. The other tab can go on.
 	for tab, load in pairs(list.loads) do

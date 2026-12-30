@@ -142,6 +142,20 @@ local function list_unsaved_files()
 	end
 end
 
+-- Remembers where you are, see state.place.
+local function remember_place()
+	if not util.is_open(state.files.win) then
+		return
+	end
+	local file, shown = lists.get_selected(state.files), state.shown_file
+	state.place = { root = state.root, file_id = file and file.id, shown_id = shown and shown.id }
+	for _, name in ipairs({ "left", "right", "merged" }) do
+		if state[name].win == vim.api.nvim_get_current_win() then
+			state.place.pane, state.place.cursor = name, vim.api.nvim_win_get_cursor(0)
+		end
+	end
+end
+
 -- Closes the view, wherever you are in it.
 function M.close_ui()
 	if not state.tab or not vim.api.nvim_tabpage_is_valid(state.tab) then
@@ -151,6 +165,7 @@ function M.close_ui()
 		util.warn("can't close the last tabpage")
 		return
 	end
+	remember_place()
 	list_unsaved_files()
 	run.stop_helpers()
 	local tab_number = vim.api.nvim_tabpage_get_number(state.tab)
