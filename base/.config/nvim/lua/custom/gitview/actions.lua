@@ -11,9 +11,35 @@ local panes = require("custom.gitview.panes")
 
 local M = {}
 
-local function has_unsaved_changes(file)
+-- Returns the buffer of a file if it has changes that you haven't saved, otherwise nil.
+local function get_unsaved_buffer(file)
 	local full_path = vim.fs.joinpath(state.root, file.path)
-	return vim.fn.bufexists(full_path) == 1 and vim.bo[vim.fn.bufadd(full_path)].modified
+	local buf = vim.fn.bufexists(full_path) == 1 and vim.fn.bufadd(full_path)
+	return buf and vim.bo[buf].modified and buf or nil
+end
+
+-- Asks if you want to save these buffers. Returns whether they're all saved now.
+local function save_buffers(buffers)
+	if #buffers == 0 then
+		return true
+	end
+	local names = vim.tbl_map(function(buf)
+		return vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t")
+	end, buffers)
+	if not util.confirm(("Save %s first?"):format(table.concat(names, ", "))) then
+		return false
+	end
+	for i, buf in ipairs(buffers) do
+		-- Fails if it's read-only for example, or if the file has changed since you opened it.
+		local ok, reason = pcall(vim.api.nvim_buf_call, buf, function()
+			vim.cmd("silent write")
+		end)
+		if not ok or vim.bo[buf].modified then
+			util.warn(("couldn't save %s: %s"):format(names[i], ok and "it still has changes" or reason:match("E%d+:[^\n]*") or reason))
+			return false
+		end
+	end
+	return true
 end
 
 -- Stages an unstaged file, unstages a staged one. For a file with conflicts,
@@ -28,8 +54,9 @@ function M.toggle_staged()
 		util.warn("this file is part of a commit or stash")
 		return
 	end
-	if not file.staged and has_unsaved_changes(file) then
-		util.warn("save the file before staging it")
+	-- Pick a neighbour already, saving can change the list.
+	local neighbour = list.items[line + 1] or list.items[line - 1]
+	if not file.staged and not save_buffers({ get_unsaved_buffer(file) }) then
 		return
 	end
 	local problem = file.conflicted and conflicts.get_conflict_problem(file)
@@ -45,8 +72,7 @@ function M.toggle_staged()
 	end
 	run.git(args)
 
-	-- Move on to a neighbour in the same list, or follow the file if it was the last.
-	local neighbour = list.items[line + 1] or list.items[line - 1]
+	-- Move on to the neighbour in the same list, or follow the file if it was the last.
 	lists.refresh_list(list)
 	lists.select_item(list, neighbour and neighbour.id or git.get_file_id(file.path, not file.staged))
 	-- Like when you move there yourself. So the lists change right away, and if you stage
@@ -62,17 +88,18 @@ local function is_uncommitted_shown()
 	return state.commit == state.uncommitted
 end
 
--- Git is about to change files. Neovim would then have an older version of them, with
--- your changes on top. Returns whether there are files like that, and warns you.
-local function warn_unsaved_buffers()
-	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-		local name = vim.api.nvim_buf_get_name(buf)
-		if vim.bo[buf].modified and vim.bo[buf].buftype == "" and vim.startswith(name, state.root .. "/") then
-			util.warn("save " .. name:sub(#state.root + 2) .. " first")
-			return true
+-- Git is about to change files. Neovim would then have an older version of them, with your
+-- changes on top. So this asks to save them. Returns whether everything is saved.
+local function save_all_buffers()
+	local unsaved = vim.tbl_filter(function(buf)
+		if not vim.bo[buf].modified or vim.bo[buf].buftype ~= "" then
+			return false
 		end
-	end
-	return false
+		-- The real path, you may have opened it through a link from outside the repository.
+		local name = vim.api.nvim_buf_get_name(buf)
+		return vim.startswith(vim.uv.fs_realpath(name) or name, state.root .. "/")
+	end, vim.api.nvim_list_bufs())
+	return save_buffers(unsaved)
 end
 
 -- Stages everything. If everything is staged already, unstages it.
@@ -87,7 +114,7 @@ function M.toggle_all_staged()
 	elseif #unstaged + #staged == 0 then
 		util.warn("there's nothing to stage")
 		return
-	elseif #unstaged > 0 and warn_unsaved_buffers() then
+	elseif #unstaged > 0 and not save_all_buffers() then
 		return
 	end
 	-- The "." matters: "git reset" without a path also forgets that you're merging.
@@ -95,14 +122,29 @@ function M.toggle_all_staged()
 	panes.refresh({ only_files = true })
 end
 
--- Some actions can't be done halfway a merge or revert. Returns whether you're in one,
--- and warns you.
+-- What git can be in the middle of, by the file or folder it keeps for that.
+local unfinished = {
+	{ "MERGE_HEAD", "merge" },
+	{ "REVERT_HEAD", "revert" },
+	{ "CHERRY_PICK_HEAD", "cherry-pick" },
+	{ "rebase-merge", "rebase" },
+	{ "rebase-apply", "rebase" },
+}
+
+-- Some actions can't be done halfway a merge or rebase. The last commit is then often not
+-- the one you think. Returns whether you're in one, and warns you.
 local function warn_unfinished()
-	local is_unfinished = git.get_git_file("MERGE_HEAD") or git.get_git_file("REVERT_HEAD") or #select(3, git.get_files()) > 0
-	if is_unfinished then
-		util.warn("finish the merge or revert first")
+	for _, item in ipairs(unfinished) do
+		if git.get_git_file(item[1]) then
+			util.warn(("finish the %s first"):format(item[2]))
+			return true
+		end
 	end
-	return is_unfinished
+	local _, _, conflicts = git.get_files() -- from a stash for example
+	if #conflicts > 0 then
+		util.warn("resolve the conflicts first")
+	end
+	return #conflicts > 0
 end
 
 -- Runs a git command that changes something, without blocking Neovim. Not with run.git(): its
@@ -246,7 +288,8 @@ function M.amend()
 		return
 	end
 	local _, staged = git.get_files()
-	if warn_unfinished() then
+	-- If a rebase stops at a commit that you wanted to edit, amending is what you should do.
+	if not git.get_git_file("rebase-merge/amend") and warn_unfinished() then
 		return
 	end
 	local message = git.get_message("HEAD")
@@ -263,7 +306,8 @@ function M.amend()
 	end)
 end
 
--- Throws away the unstaged changes in the selected file.
+-- Throws away the changes in the selected file. For a staged file also the unstaged ones, so
+-- it's the same as in the last commit again.
 function M.discard()
 	local list = state.files
 	local file, line = lists.get_selected(list)
@@ -272,27 +316,60 @@ function M.discard()
 	elseif file.conflicted then
 		util.warn("this file has conflicts, resolve them or abort the merge")
 		return
-	elseif file.staged then
-		util.warn("unstage it first")
+	elseif file.is_submodule or vim.endswith(file.path, "/") then
+		util.warn("this is another repository, please discard its changes in there")
 		return
-	elseif not file.status:match("[MDT?]") or vim.endswith(file.path, "/") then
-		util.warn("can't discard this one, please do it in lazygit") -- "git add -N", or another repository
-		return
-	elseif has_unsaved_changes(file) then
-		util.warn("save the file first")
+	elseif file.staged and warn_unfinished() then
+		return -- it would throw away what you're merging, without a conflict to tell you
+	end
+
+	local other -- the same file in the unstaged list
+	for _, unstaged in ipairs(file.staged and git.get_files() or {}) do
+		other = unstaged.path == file.path and unstaged or other
+		if unstaged.status == "?" and (unstaged.path == file.path or unstaged.path == file.old_path) then
+			util.warn("there's also a new file with this name, so unstage this one instead")
+			return
+		end
+	end
+
+	-- A new file gets deleted, others go back to the old version. For a rename it's both:
+	-- the new name is deleted and the old one comes back. "A" is also "git add -N".
+	local is_new = file.status:match("[?AC]")
+	local path_to_delete = (is_new or file.status == "R") and file.path
+	local path_to_restore = not is_new and (file.old_path or file.path)
+
+	local unsaved_buf = get_unsaved_buffer(file)
+	local kind = file.staged and (other and "staged and unstaged" or "staged") or "unstaged"
+	local question = ("Discard the %s changes in %s?"):format(kind, file.path)
+	if is_new then
+		question = ("Delete %s? It's not in any commit yet."):format(file.path)
+	elseif path_to_delete then
+		question = ("Rename %s back to %s, and discard its changes?"):format(file.path, file.old_path)
+	end
+	if unsaved_buf then
+		question = question .. "\nIt also has changes that you haven't saved, you'd lose those too."
+	end
+	if not util.confirm(question) then
 		return
 	end
 
-	if file.status == "?" then
-		if not util.confirm(("Delete %s? Git doesn't have a copy of it."):format(file.path)) then
-			return
+	local ok = true
+	if path_to_delete then
+		local command = file.status == "?" and "clean" or "rm"
+		ok = run.git({ command, "--force", "--quiet", "--", path_to_delete })
+	end
+	if ok and path_to_restore then
+		local from = file.staged and { "--source=HEAD", "--staged", "--worktree" } or { "--worktree" }
+		ok = run.git(vim.list_extend(vim.list_extend({ "restore" }, from), { "--", path_to_restore }))
+	end
+	if ok and unsaved_buf then
+		if vim.uv.fs_stat(vim.api.nvim_buf_get_name(unsaved_buf)) then
+			vim.api.nvim_buf_call(unsaved_buf, function()
+				vim.cmd("silent edit!")
+			end)
+		else
+			vim.bo[unsaved_buf].modified = false -- there's nothing left to save it to
 		end
-		run.git({ "clean", "--force", "--quiet", "--", file.path })
-	else
-		if not util.confirm(("Discard the unstaged changes in %s?"):format(file.path)) then
-			return
-		end
-		run.git({ "restore", "--worktree", "--", file.path })
 	end
 	local neighbour = list.items[line + 1] or list.items[line - 1]
 	lists.select_item(list, neighbour and neighbour.id)
@@ -307,10 +384,12 @@ function M.stash()
 	if #conflicts > 0 then
 		util.warn("resolve the conflicts first")
 		return
-	elseif #unstaged + #staged == 0 then
-		util.warn("there's nothing to stash")
+	elseif not save_all_buffers() then
 		return
-	elseif warn_unsaved_buffers() then
+	end
+	unstaged, staged = git.get_files() -- again, you may just have saved the only change
+	if #unstaged + #staged == 0 then
+		util.warn("there's nothing to stash")
 		return
 	end
 	vim.ui.input({ prompt = "Stash message (optional): " }, function(message)
@@ -335,10 +414,7 @@ function M.abort_merge()
 		util.warn("there's no merge or revert to abort")
 		return
 	end
-	if warn_unsaved_buffers() then
-		return
-	end
-	if util.confirm("Abort the " .. command .. "? You'll lose the conflicts you've already resolved.") then
+	if util.confirm("Abort the " .. command .. "? You'll lose the conflicts you've already resolved.") and save_all_buffers() then
 		run_in_background({ command, "--abort" }, { list = state.files, label = "aborting…", message = "aborted the " .. command })
 	end
 end
@@ -359,7 +435,7 @@ function M.switch_branch()
 	elseif branch.is_current then
 		util.warn("you're already on this branch")
 		return
-	elseif warn_unsaved_buffers() then
+	elseif not save_all_buffers() then
 		return
 	end
 
@@ -390,7 +466,7 @@ end
 local function create_branch(from_name, from_id)
 	vim.ui.input({ prompt = ("New branch from %s: "):format(from_name) }, function(name)
 		name = vim.trim(name or "")
-		if name == "" or warn_unsaved_buffers() then
+		if name == "" or not save_all_buffers() then
 			return
 		end
 		-- No tracking: otherwise a branch from origin/main would pull from that.
@@ -433,7 +509,7 @@ function M.merge_branch()
 	elseif branch.is_current then
 		util.warn("select another branch, it gets merged into the one you're on")
 		return
-	elseif warn_unsaved_buffers() or not util.confirm(("Merge %s into %s?"):format(branch.name, current.name)) then
+	elseif not util.confirm(("Merge %s into %s?"):format(branch.name, current.name)) or not save_all_buffers() then
 		return
 	end
 	run_in_background({ "merge", "--no-edit", branch.id }, {
@@ -531,7 +607,7 @@ function M.push()
 end
 
 function M.pull()
-	if not warn_unsaved_buffers() then
+	if save_all_buffers() then
 		run_in_background({ "pull", "--ff-only" }, { list = state.branches, label = "pulling…" })
 	end
 end
@@ -688,15 +764,13 @@ function M.fix_commit()
 	elseif #commit.parents > 1 or run.git({ "rev-list", "--merges", "--max-count=1", commit.hash .. "..HEAD" }) ~= "" then
 		util.warn("there's a merge in between, please do this one in lazygit")
 		return
-	elseif warn_unsaved_buffers() then
-		return
 	end
 
 	local question = ('Add %d staged file%s to "%s"?'):format(#staged, #staged == 1 and "" or "s", commit.subject)
 	if git.is_pushed(commit.hash) then
 		question = question .. "\nYou've already pushed this commit, so you'll have to force push."
 	end
-	if not util.confirm(question) then
+	if not util.confirm(question) or not save_all_buffers() then
 		return
 	end
 	local start = commit.parents[1] or "--root"
@@ -718,7 +792,7 @@ end
 -- Makes a new commit that does the opposite of the selected one.
 function M.revert_commit()
 	local commit = get_selected_commit()
-	if not commit or warn_unsaved_buffers() or not util.confirm(('Revert "%s"?'):format(commit.subject)) then
+	if not commit or not util.confirm(('Revert "%s"?'):format(commit.subject)) or not save_all_buffers() then
 		return
 	end
 	local args = { "revert", "--no-edit", commit.hash }
@@ -762,7 +836,7 @@ end
 -- removes the stash. If there are conflicts, git always keeps it.
 local function restore_stash(command)
 	local stash = get_selected_stash()
-	if not stash or warn_unsaved_buffers() then
+	if not stash or not save_all_buffers() then
 		return
 	end
 	local options = {

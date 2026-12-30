@@ -178,6 +178,155 @@ test("discard asks first", function()
 	wait_for_git("git diff --name-only", "")
 end)
 
+-- Puts a line at the top of an open file without saving it.
+local function edit_buffer(name, text)
+	lua([[
+		local name, text = ...
+		vim.api.nvim_buf_set_lines(vim.fn.bufnr(name), 0, 0, false, { text })
+	]], name, text)
+end
+
+local function get_messages()
+	return lua([[return vim.fn.execute("messages")]])
+end
+
+test("discard also takes unsaved changes, undo brings them back", function()
+	sh("echo change >> a.txt")
+	open()
+	edit_buffer("a.txt", "unsaved")
+	select_line("files", "M a.txt")
+	press("dn")
+	assert(lua("return vim.bo[vim.fn.bufnr('a.txt')].modified"), "it's gone already")
+	press("dy")
+	wait_for_git("git diff --name-only", "")
+	is_equal(lua("return vim.fn.getbufline('a.txt', 1, '$')")[1], "a")
+	assert(not lua("return vim.bo[vim.fn.bufnr('a.txt')].modified"), "still unsaved")
+	lua("vim.api.nvim_buf_call(vim.fn.bufnr('a.txt'), function() vim.cmd('silent undo') end)")
+	is_equal(lua("return vim.fn.getbufline('a.txt', 1, '$')")[1], "unsaved")
+end)
+
+test("discard an untracked file with unsaved changes", function()
+	sh("echo new > n.txt")
+	open()
+	select_line("files", "n.txt") -- the preview opens it
+	edit_buffer("n.txt", "unsaved")
+	press("dy")
+	wait_for_git("git status --short", "")
+	is_equal(sh("ls"), "a.txt")
+end)
+
+test("discard staged files", function()
+	commit("old name.txt", "1\n2\n3\n4\n5\n6", "to rename")
+	commit("gone.txt", "gone", "to delete")
+	sh("echo staged >> a.txt; echo new > new.txt; git rm -q gone.txt; git mv 'old name.txt' 'new name.txt'; git add .")
+	sh("echo unstaged >> a.txt; echo unstaged >> new.txt; echo unstaged >> 'new name.txt'")
+	open()
+	for _, text in ipairs({ "M a.txt", "A new.txt", "D gone.txt", "R " }) do
+		select_line("files", "Staged") -- the same file is also under "Unstaged"
+		lua([[
+			local list = require("custom.gitview.state").files
+			for line, file in pairs(list.items) do
+				if file.staged and file.status == ... then
+					vim.api.nvim_win_set_cursor(list.win, { line, 0 })
+				end
+			end
+		]], text:sub(1, 1))
+		press("dy")
+		vim.wait(200)
+	end
+	is_equal(sh("git status --short"), "")
+	is_equal(sh("ls"), "a.txt\ngone.txt\nold name.txt")
+end)
+
+test("discard an unstaged change keeps what's staged", function()
+	sh("echo staged >> a.txt; git add .; echo unstaged >> a.txt")
+	open()
+	select_line("files", "M a.txt")
+	lua([[
+		local list = require("custom.gitview.state").files
+		for line, file in pairs(list.items) do
+			if not file.staged and file.path then
+				vim.api.nvim_win_set_cursor(list.win, { line, 0 })
+			end
+		end
+	]])
+	press("dy")
+	wait_for_git("git status --short", "M  a.txt")
+	is_equal(sh("cat a.txt"), "a\nstaged")
+end)
+
+test("discard doesn't touch a new file with the name of a deleted one", function()
+	sh("git rm -q --cached a.txt; echo mine > a.txt")
+	open()
+	select_line("files", "D a.txt")
+	press("dy")
+	is_equal(sh("cat a.txt"), "mine")
+	assert(get_messages():find("also a new file", 1, true), get_messages())
+end)
+
+test("discard after git add -N", function()
+	sh("echo new > n.txt; git add -N n.txt")
+	open()
+	select_line("files", "n.txt")
+	press("dy")
+	wait_for_git("git status --short", "")
+	is_equal(sh("ls"), "a.txt")
+end)
+
+test("discard says why it can't do a submodule", function()
+	sh("git init -q sub; cd sub; echo 1 > f; git add f; git commit -qm s; cd ..; git add sub 2>/dev/null; git commit -qm sub; echo 2 > sub/f")
+	open()
+	select_line("files", "sub")
+	press("d")
+	assert(get_messages():find("another repository", 1, true), get_messages())
+	is_equal(sh("cat sub/f"), "2")
+end)
+
+test("offers to save files first", function()
+	sh("git branch other; echo change >> a.txt; echo b > b.txt")
+	open()
+	edit_buffer("a.txt", "unsaved")
+	select_line("files", "M a.txt")
+	press("sn")
+	is_equal(sh("git diff --cached --name-only"), "")
+	press("sy")
+	wait_for_git("git show :a.txt | head -1", "unsaved")
+
+	-- Also a file that isn't in a window.
+	lua("vim.cmd.badd('b.txt') vim.fn.bufload('b.txt')")
+	edit_buffer("b.txt", "also unsaved")
+	select_line("branches", "other")
+	press("sy")
+	wait_for_git("git branch --show-current", "other")
+	is_equal(sh("head -1 b.txt"), "also unsaved")
+end)
+
+test("stops if a file can't be saved", function()
+	sh("git branch other")
+	open()
+	edit_buffer("a.txt", "unsaved")
+	lua("vim.bo[vim.fn.bufnr('a.txt')].readonly = true")
+	select_line("branches", "other")
+	press("sy")
+	vim.wait(300)
+	is_equal(sh("git branch --show-current"), "main")
+	assert(get_messages():find("couldn't save a.txt", 1, true), get_messages())
+end)
+
+test("no amending during a rebase, except where it stops for that", function()
+	sh("git switch -qc other; echo o > a.txt; git commit -qam other; git switch -q main; echo m > a.txt; git commit -qam mine")
+	sh("git rebase other >/dev/null 2>&1 || true; echo both > a.txt; git add a.txt")
+	open()
+	select_line("files", "a.txt")
+	press("A")
+	assert(get_messages():find("finish the rebase first", 1, true), get_messages())
+	press("<Esc>")
+	sh("GIT_EDITOR=true git rebase --continue >/dev/null 2>&1; GIT_SEQUENCE_EDITOR='sed -i.bak s/^pick/edit/' git rebase -q -i HEAD~1 >/dev/null 2>&1")
+	press("A")
+	press("<Esc>ccchanged<Esc><CR>")
+	wait_for_git("git log -1 --format=%s", "changed")
+end)
+
 test("stash, with untracked files, and pop", function()
 	sh("echo change >> a.txt; mkdir 'a dir'; echo new > 'a dir/new.txt'")
 	open()

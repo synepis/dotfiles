@@ -59,6 +59,9 @@ function M.get_files()
 		end
 		local conflicted = x == "U" or y == "U" or x .. y == "AA" or x .. y == "DD"
 
+		-- <submodule> is "N..." for a normal file, and starts with "S" for a submodule.
+		local is_submodule = kind:match("[12]") and rest:match("^%S+ S") ~= nil
+
 		if conflicted then
 			table.insert(conflicts, {
 				id = "conflict:" .. path,
@@ -71,12 +74,14 @@ function M.get_files()
 			local file = { status = x, path = path, staged = true, head_hash = head_hash, staged_hash = staged_hash }
 			file.id = M.get_file_id(path, true)
 			file.old_path = staged_rename and old_path
+			file.is_submodule = is_submodule
 			table.insert(staged, file)
 		end
 		if not conflicted and y ~= " " then
 			local file = { status = y, path = path, staged = false, staged_hash = staged_hash }
 			file.id = M.get_file_id(path, false)
 			file.old_path = unstaged_rename and old_path
+			file.is_submodule = is_submodule
 			table.insert(unstaged, file)
 		end
 		i = i + 1
