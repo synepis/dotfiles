@@ -6,6 +6,7 @@ local state = require("custom.gitview.state")
 local util = require("custom.gitview.util")
 local run = require("custom.gitview.run")
 local git = require("custom.gitview.git")
+local compare = require("custom.gitview.compare")
 local graph = require("custom.gitview.graph")
 local tree = require("custom.gitview.tree")
 local lists = require("custom.gitview.lists")
@@ -49,6 +50,25 @@ function state.files.render()
 		if #section.rows == 0 then
 			section.notes = { "Both have exactly the same files." }
 		end
+		lists.set_list(state.files, { section })
+		return
+	end
+	if commit.kind == "changed" then
+		local section = get_section("Changed in this commit", git.get_compared_files(commit))
+		section.notes = { commit.subject }
+		if commit.is_message_changed then
+			table.insert(section.notes, #section.rows == 0 and "Only the message is different." or "The message is different too.")
+		end
+		if not commit.old_tree then
+			vim.list_extend(section.notes, { "Can't redo the old version here, so you", "also see changes from other commits." })
+		end
+		lists.set_list(state.files, { section })
+		return
+	end
+	if commit.is_match then
+		local texts = { same = "The same in both versions.", gone = "Only in the old version.", new = "Only in the new version." }
+		local section = get_section("Files in " .. commit.name, git.get_commit_files(commit.name, commit.hash_shown))
+		section.notes = { commit.subject, texts[commit.kind] }
 		lists.set_list(state.files, { section })
 		return
 	end
@@ -169,8 +189,17 @@ function state.commits.render()
 		list.shown = nil
 		local old, new = branch.old, branch.new
 		local notes = { ("old: %s (%s)"):format(old.name, old.hash:sub(1, 8)), ("new: %s (%s)"):format(new.name, new.hash:sub(1, 8)) }
-		-- The comparison is also the only thing in its own list.
+		-- The comparison is also the first thing in its own list.
 		local rows = { { text = "All differences", item = branch } }
+		for _, match in ipairs(branch.matches or {}) do
+			local kind = compare.kinds[match.kind]
+			local text = ("%s %s %s"):format(kind.symbol, match.name, match.subject)
+			-- What's the same is grey, so the others stand out.
+			local length = match.kind == "same" and #text or #kind.symbol
+			table.insert(rows, { text = text, item = match, highlights = ("0,%d,%s;"):format(length, kind.highlight) })
+		end
+		table.insert(notes, branch.matches and compare.get_summary(branch.matches) or branch.problem or "Matching the commits…")
+		table.insert(notes, branch.hidden)
 		lists.set_list(list, { { title = "Comparison", hides_total = true, notes = notes, rows = rows } })
 		return
 	end

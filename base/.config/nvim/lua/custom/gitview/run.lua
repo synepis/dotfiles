@@ -136,6 +136,13 @@ local function start_git(command, stdin)
 	return result.code == 0 and result.stdout or result.stderr, tostring(result.code)
 end
 
+-- Runs git and returns its output, or nil if it failed. Unlike M.git() it doesn't show the
+-- error: for when that's just one of the possible answers.
+function M.try_git(args, stdin)
+	local output, code = start_git(vim.list_extend({ "git", "--no-optional-locks" }, args), stdin)
+	return code == "0" and output or nil
+end
+
 -- Runs git in the repository and returns its output, or nil if it failed. stdin is
 -- optional.
 function M.git(args, stdin)

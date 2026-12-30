@@ -1062,6 +1062,137 @@ test("compare two branches and two commits", function()
 	assert(vim.startswith(get_selection(), "main |"), get_selection())
 end)
 
+-- Makes a branch "old", and "new": the same after a rebase onto a newer main, with changes.
+local function make_versions()
+	commit("a.txt", table.concat(vim.fn.range(1, 60), "\n"), "numbers")
+	local function change(script, message)
+		sh(("sed -i.bak '%s' a.txt; rm a.txt.bak; git commit -qam '%s'"):format(script, message))
+	end
+	sh("git switch -qc old")
+	change("5s/$/ five/;6s/$/ six/;7s/$/ seven/", "tweaked")
+	change("25s/.*/something/", "one line")
+	change("35s/$/ same/", "unchanged")
+	change("45s/$/ message/", "other message")
+	commit("gone.txt", "gone", "dropped")
+	sh("git switch -q main; echo readme > README; sed -i.bak '55s/$/ from main/' a.txt; rm a.txt.bak; git add .; git commit -qm 'on main'")
+	sh("git switch -qc new")
+	change("5s/$/ five/;6s/$/ six/;7s/$/ seven!/", "tweaked")
+	change("25s/.*/completely different here/", "one line")
+	change("35s/$/ same/", "unchanged")
+	sh("sed -i.bak '45s/$/ message/' a.txt; rm a.txt.bak; git commit -qam 'other message' -m 'with an explanation'")
+	commit("added.txt", "added", "extra")
+	sh("git switch -q main")
+end
+
+local function compare(old, new)
+	for name, key in vim.spairs({ ["1" .. old] = "v", ["2" .. new] = "=" }) do
+		lua([[
+			local list = require("custom.gitview.state").branches
+			vim.api.nvim_set_current_win(list.win)
+			for line, item in pairs(list.items) do
+				if item.name == ... then
+					vim.api.nvim_win_set_cursor(list.win, { line, 0 })
+				end
+			end
+		]], name:sub(2))
+		press(key)
+	end
+	assert(vim.wait(5000, function()
+		return not get_list("commits"):find("Matching", 1, true)
+	end, 20), "it's still matching")
+end
+
+test("match the commits of a rewritten branch", function()
+	make_versions()
+	open()
+	compare("old", "new")
+	local commits = get_list("commits"):gsub("%x%x%x%x%x%x%x%x", "#")
+	is_equal(commits, table.concat({
+		"old: old (#)",
+		"new: new (#)",
+		"1 same, 3 changed, 1 gone, 1 new",
+		"1 commit of the main branch left out",
+		"  All differences",
+		"  + # extra",
+		"  - # dropped",
+		"  ! # other message",
+		"  = # unchanged",
+		"  ! # one line",
+		"  ! # tweaked",
+	}, "\n"))
+
+	-- Only what was changed in that commit. Not the ones before it, or on main.
+	local function get_changes()
+		return lua([[
+			local state = require("custom.gitview.state")
+			local function get(pane) return vim.api.nvim_buf_get_lines(pane.buf, 0, -1, false) end
+			local left, right, changes = get(state.left), get(state.right), {}
+			for i = 1, math.max(#left, #right) do
+				if left[i] ~= right[i] then
+					table.insert(changes, ("%s > %s"):format(left[i], right[i]))
+				end
+			end
+			return table.concat(changes, ", ")
+		]])
+	end
+	select_line("commits", "tweaked")
+	is_equal(get_changes(), "7 seven > 7 seven!")
+	select_line("commits", "one line")
+	is_equal(get_changes(), "something > completely different here")
+	select_line("commits", "other message")
+	assert(get_list("files"):find("Only the message is different", 1, true), get_list("files"))
+	is_equal(get_shown_file(), "")
+	select_line("commits", "unchanged")
+	is_equal(get_changes(), "35 > 35 same") -- what the commit does
+	select_line("commits", "dropped")
+	is_equal(get_shown_file(), "gone.txt")
+	assert(get_list("files"):find("Only in the old version", 1, true), get_list("files"))
+	select_line("commits", "extra")
+	is_equal(get_shown_file(), "added.txt")
+
+	-- It stays like that after a refresh, and other actions know it's not a normal commit.
+	press("R")
+	is_equal(get_shown_file(), "added.txt")
+	press("u")
+	assert(get_messages():find("select a commit first", 1, true), get_messages())
+end)
+
+test("match small commits that git doesn't pair", function()
+	commit("a.txt", table.concat(vim.fn.range(1, 20), "\n"), "numbers")
+	sh([[
+		git switch -qc old; sed -i.bak 's/^3$/three/' a.txt; git commit -qam one; sed -i.bak 's/^15$/fifteen/' a.txt; git commit -qam two
+		git switch -qc new main; sed -i.bak 's/^3$/THREE/' a.txt; git commit -qam one; sed -i.bak 's/^15$/fifteen!/' a.txt; git commit -qam two
+		rm a.txt.bak; git switch -q main
+	]])
+	open()
+	assert(sh("git range-diff -s old...new"):find("[<>]"), "git pairs them now, so this doesn't test anything")
+	compare("old", "new")
+	assert(get_list("commits"):find("\n2 changed\n"), get_list("commits"))
+end)
+
+test("match commits if one branch is behind, or has nothing in common", function()
+	sh("git switch -qc ahead; echo 1 >> a.txt; git commit -qam one; echo 2 >> a.txt; git commit -qam two; git switch -q --orphan alone; git commit -q --allow-empty -m alone; git switch -q main")
+	open()
+	compare("main", "ahead")
+	local commits = get_list("commits")
+	assert(commits:find("\n2 new\n") and commits:find("two.*one"), commits)
+	compare("ahead", "main")
+	commits = get_list("commits")
+	assert(commits:find("\n2 gone\n") and commits:find("- %x+ two"), commits)
+	compare("ahead", "alone")
+	assert(get_list("commits"):find("no commits in common", 1, true), get_list("commits"))
+end)
+
+test("a tweak that conflicts is compared as it is", function()
+	commit("a.txt", "1", "one")
+	sh("git switch -qc old; echo old > a.txt; git commit -qam change; git switch -q main; echo main > a.txt; git commit -qam main; git switch -qc new; echo new > a.txt; git commit -qam change; git switch -q main")
+	open()
+	compare("old", "new")
+	select_line("commits", "! ")
+	assert(get_list("files"):find("Can't redo the old version", 1, true), get_list("files"))
+	is_equal(get_shown_file(), "a.txt")
+end)
+
 test("compare two commits with the same files", function()
 	commit("b.txt", "b", "second")
 	sh("git branch other; git commit -q --amend -m 'other message'")

@@ -6,6 +6,7 @@
 local config = require("custom.gitview.config")
 local state = require("custom.gitview.state")
 local util = require("custom.gitview.util")
+local run = require("custom.gitview.run")
 local git = require("custom.gitview.git")
 local lists = require("custom.gitview.lists")
 local diff = require("custom.gitview.diff")
@@ -109,6 +110,7 @@ function M.open_ui()
 	state.branch = git.get_current_branch()
 	state.commit = state.uncommitted
 	state.filters = {}
+	run.cancel_task(state.comparison and state.comparison.task)
 	state.marked, state.comparison = nil, nil
 	state.files.collapsed = {}
 

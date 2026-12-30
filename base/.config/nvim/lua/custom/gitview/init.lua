@@ -6,6 +6,7 @@
 --   util       messages, questions, popups
 --   run        running git, and work in the background
 --   git        what we ask git, and reading the answers
+--   compare    matches the commits of two versions of a branch
 --   graph      works out the graph of commits
 --   tree       puts files in a tree of directories
 --   lists      what the three lists have in common

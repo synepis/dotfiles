@@ -5,6 +5,7 @@ local state = require("custom.gitview.state")
 local util = require("custom.gitview.util")
 local run = require("custom.gitview.run")
 local git = require("custom.gitview.git")
+local compare = require("custom.gitview.compare")
 local lists = require("custom.gitview.lists")
 local conflicts = require("custom.gitview.conflicts")
 local panes = require("custom.gitview.panes")
@@ -624,6 +625,7 @@ end
 function M.delete_branch()
 	local selected = lists.get_selected(state.branches)
 	if selected and selected == state.comparison then
+		run.cancel_task(state.comparison.task)
 		state.comparison = nil
 		panes.refresh()
 		return
@@ -754,7 +756,8 @@ function M.toggle_mark()
 end
 
 -- Compares the marked commit or branch with the selected one: which files differ, and how.
--- They don't need to have anything to do with each other.
+-- They don't need to have anything to do with each other. If they're two versions of a branch,
+-- it also matches their commits.
 function M.compare()
 	local old, new = state.marked, get_selected_version()
 	if not new then
@@ -767,20 +770,32 @@ function M.compare()
 		return
 	end
 	state.marked = nil
+	run.cancel_task(state.comparison and state.comparison.task)
 	-- It's in the list of branches, and also in its own list of commits.
-	state.comparison = {
+	local comparison = {
 		id = ("compare %s %s"):format(old.hash, new.hash),
 		is_uncounted = true,
 		is_special = true,
 		old = old,
 		new = new,
 	}
+	state.comparison = comparison
+	comparison.task = run.start_task(function()
+		compare.match_commits(comparison)
+		comparison.task = nil
+		vim.schedule(function()
+			if state.comparison == comparison and state.branch == comparison and util.is_open(state.commits.win) then
+				lists.refresh_list(state.commits)
+			end
+		end)
+	end)
+
 	lists.refresh_list(state.branches)
 	lists.select_item(state.branches, state.comparison.id)
 	lists.scroll_to_top(state.branches)
 	panes.show_selected(state.branches)
-	vim.api.nvim_set_current_win(state.files.win)
-	panes.show_selected(state.files)
+	vim.api.nvim_set_current_win(state.commits.win)
+	panes.show_selected(state.commits)
 	vim.cmd("redraw!")
 end
 
