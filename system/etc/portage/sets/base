@@ -16,6 +16,8 @@ net-firewall/nftables
 net-misc/chrony
 net-misc/dhcpcd
 sys-apps/dbus
+sys-apps/pciutils
+sys-apps/usbutils
 sys-auth/elogind
 sys-boot/refind
 sys-fs/btrfs-progs
