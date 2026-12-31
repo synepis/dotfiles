@@ -173,6 +173,24 @@ local function add_details(match)
 	end
 end
 
+-- Finds the authors, "git range-diff" doesn't return them.
+local function add_authors(matches)
+	if #matches == 0 then
+		return
+	end
+	local args = { "log", "--no-walk=unsorted", "--no-show-signature", "--format=%H %an" }
+	for _, match in ipairs(matches) do
+		table.insert(args, match.hash_shown)
+	end
+	local authors = {}
+	for hash, author in (run.git(args) or ""):gmatch("(%x+) ([^\n]*)") do
+		authors[hash] = author
+	end
+	for _, match in ipairs(matches) do
+		match.author = authors[match.hash_shown] or ""
+	end
+end
+
 -- Matches the commits of a comparison, see actions.compare(). Takes a while, so it's for a
 -- background task. Sets one of these in the comparison:
 --   matches   newest first, a list of { kind = "changed", subject = ..., old_hash = ...,
@@ -220,6 +238,7 @@ function M.match_commits(comparison)
 	for _, match in ipairs(matches) do
 		add_details(match)
 	end
+	add_authors(matches)
 
 	local hidden = old_start.hidden + new_start.hidden
 	if hidden > 0 then

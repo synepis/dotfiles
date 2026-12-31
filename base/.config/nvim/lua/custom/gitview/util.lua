@@ -1,5 +1,7 @@
 -- Small things that several files need: messages, questions, popups and text.
 
+local config = require("custom.gitview.config")
+
 local M = {}
 
 function M.notify(message, level)
@@ -34,6 +36,33 @@ function M.join_lines(lines, fileformat, has_final_newline)
 	end
 	local newline = fileformat == "dos" and "\r\n" or "\n"
 	return table.concat(lines, newline) .. (has_final_newline and newline or "")
+end
+
+-- Makes a column of the authors of these commits. Returns a table of name -> text, all as wide
+-- as the longest name. There can be very many commits but only a few authors, so this only
+-- looks at each name once.
+function M.align_authors(commits)
+	local max_width = config.author_width or 10 -- if your config.lua doesn't have it yet
+	local texts, widths, column_width = {}, {}, 0
+	for _, commit in ipairs(commits) do
+		local name = commit.author
+		if not texts[name] then
+			local text = name
+			if vim.fn.strdisplaywidth(name) > max_width then
+				local length = max_width - 1
+				repeat -- some characters are two columns wide
+					text = vim.fn.strcharpart(name, 0, length) .. "…"
+					length = length - 1
+				until vim.fn.strdisplaywidth(text) <= max_width or length < 0
+			end
+			texts[name], widths[name] = text, vim.fn.strdisplaywidth(text)
+			column_width = math.max(column_width, widths[name])
+		end
+	end
+	for name, text in pairs(texts) do
+		texts[name] = max_width > 0 and text .. (" "):rep(column_width - widths[name]) .. " " or ""
+	end
+	return texts
 end
 
 function M.is_open(win)

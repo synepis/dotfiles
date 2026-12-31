@@ -161,8 +161,14 @@ local function load_commits(limit, branch_id, has_uncommitted, get_matching)
 		end
 	else
 		commits, has_more = git.get_commits(branch_id, limit)
+		local authors = util.align_authors(commits)
 		for _, commit in ipairs(commits) do
-			table.insert(rows, { text = commit.id .. " " .. commit.subject, item = commit })
+			local start, author = commit.id .. " ", authors[commit.author]
+			table.insert(rows, {
+				text = start .. author .. commit.subject,
+				highlights = ("%d,%d,GitviewAuthor;"):format(#start, #start + #author),
+				item = commit,
+			})
 			run.pause()
 		end
 	end
@@ -197,12 +203,17 @@ function state.commits.render()
 		local notes = { "old: " .. describe(old), "new: " .. describe(new) }
 		-- The comparison is also the first thing in its own list.
 		local rows = { { text = "All differences", item = branch } }
+		local authors = util.align_authors(branch.matches or {})
 		for _, match in ipairs(branch.matches or {}) do
 			local kind = compare.kinds[match.kind]
-			local text = ("%s %s %s"):format(kind.symbol, match.name, match.subject)
-			-- What's the same is grey, so the others stand out.
-			local length = match.kind == "same" and #text or #kind.symbol
-			table.insert(rows, { text = text, item = match, highlights = ("0,%d,%s;"):format(length, kind.highlight) })
+			local start, author = ("%s %s "):format(kind.symbol, match.name), authors[match.author]
+			local text = start .. author .. match.subject
+			local highlights = ("0,%d,%s;%d,%d,GitviewAuthor;"):format(#kind.symbol, kind.highlight, #start, #start + #author)
+			if match.kind == "same" then
+				-- What's the same is grey, so the others stand out.
+				highlights = ("0,%d,%s;"):format(#text, kind.highlight)
+			end
+			table.insert(rows, { text = text, item = match, highlights = highlights })
 		end
 		table.insert(notes, branch.matches and compare.get_summary(branch.matches) or branch.problem or "Matching the commits…")
 		table.insert(notes, branch.hidden)

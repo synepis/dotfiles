@@ -2,6 +2,7 @@
 -- only turns commits into rows for lists.build_lines(), it doesn't know about windows.
 
 local config = require("custom.gitview.config")
+local util = require("custom.gitview.util")
 local run = require("custom.gitview.run")
 
 local M = {}
@@ -235,7 +236,7 @@ local function build_graph(commits)
 	return rows
 end
 
--- Returns the rows of the "graph" tab: "│ ● a1b2c3d [main] [origin/main] Fix bug".
+-- Returns the rows of the "graph" tab: "│ ● a1b2c3d Joe [main] [origin/main] Fix bug".
 -- matching is nil or a set of hashes: other commits are greyed out then, and can't be
 -- selected.
 function M.get_graph_rows(commits, matching)
@@ -247,6 +248,7 @@ function M.get_graph_rows(commits, matching)
 	end
 
 	local rows = {}
+	local authors = util.align_authors(commits)
 	for i, commit in ipairs(commits) do
 		run.pause()
 		local is_dimmed = matching and not matching[commit.hash]
@@ -278,6 +280,7 @@ function M.get_graph_rows(commits, matching)
 			end
 		end
 		add((" "):rep(graph_width - #graph[i]) .. " " .. commit.id .. " ")
+		add(authors[commit.author], "GitviewAuthor")
 		for _, ref in ipairs(commit.refs) do
 			local format = ({ current = "[*%s]", merged = "(%s)" })[ref.kind] or "[%s]"
 			add(format:format(ref.name), ref_groups[ref.kind])

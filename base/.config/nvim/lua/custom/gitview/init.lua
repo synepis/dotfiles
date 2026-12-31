@@ -117,6 +117,7 @@ function M.setup()
 	vim.api.nvim_set_hl(0, "GitviewLocalRef", { link = "Function", default = true })
 	vim.api.nvim_set_hl(0, "GitviewRemoteRef", { link = "DiagnosticWarn", default = true })
 	vim.api.nvim_set_hl(0, "GitviewMergedRef", { link = "LineNr", default = true })
+	vim.api.nvim_set_hl(0, "GitviewAuthor", { link = "Comment", default = true })
 	vim.api.nvim_set_hl(0, "GitviewTagRef", { link = "Comment", default = true })
 	vim.api.nvim_set_hl(0, "GitviewDimmed", { link = "NonText", default = true })
 	-- The status of a file, and of a commit in a comparison.

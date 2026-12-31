@@ -114,6 +114,7 @@ local function open()
 		-- What the tests look for, whatever your own settings are.
 		local config = require("custom.gitview.config")
 		config.open_symbol, config.collapsed_symbol = "▼", "▶"
+		config.author_width = 10
 		require("custom.gitview").toggle_ui()
 	]], config_dir)
 	vim.wait(400)
@@ -203,6 +204,39 @@ test("the status of a file has a colour", function()
 		end
 		return table.concat(found, ", ")
 	]]), "M Changed, D Deleted, ? Added, A Added, R Renamed")
+end)
+
+test("the authors are in a column", function()
+	for name, message in vim.spairs({ Bo = "short name", ["Alexandra Longname"] = "long name", ["山田太郎山田太郎"] = "wide name" }) do
+		sh(("git commit -q --allow-empty --author='%s <a@b>' -m '%s'"):format(name, message))
+	end
+	sh("git branch other")
+	open()
+	-- Returns the author and the message, and checks that all messages start in the same column.
+	local function get_authors()
+		local found, columns = {}, {}
+		for _, line in ipairs(vim.split(get_list("commits"), "\n")) do
+			local before, author, message = line:match("^(.-%x%x%x%x%x%x%x+ )(.-) +(%[?[%a*]*%]? ?%[?%a*%]? ?%a+ name)$")
+			if before then
+				columns[vim.fn.strdisplaywidth(line:sub(1, #line - #message))] = true
+				table.insert(found, author)
+			end
+		end
+		is_equal(#vim.tbl_keys(columns), 1)
+		table.sort(found)
+		return table.concat(found, "|")
+	end
+	is_equal(get_authors(), "Alexandra…|Bo|山田太郎…")
+	select_line("commits", "short name")
+	press("<Tab>")
+	is_equal(get_authors(), "Alexandra…|Bo|山田太郎…")
+
+	-- Without them.
+	lua("require('custom.gitview.config').author_width = 0")
+	press("<Tab>")
+	lua("require('custom.gitview.state').commits.loads = {} require('custom.gitview.state').commits.shown = nil")
+	press("R")
+	assert(get_list("commits"):find("%x+ short name"), get_list("commits"))
 end)
 
 test("collapse and open a directory", function()
@@ -1207,12 +1241,12 @@ test("match the commits of a rewritten branch", function()
 		"1 same, 3 changed, 1 gone, 1 new",
 		"1 commit of the main branch left out",
 		"  All differences",
-		"  + # extra",
-		"  - # dropped",
-		"  ! # other message",
-		"  = # unchanged",
-		"  ! # one line",
-		"  ! # tweaked",
+		"  + # Test extra",
+		"  - # Test dropped",
+		"  ! # Test other message",
+		"  = # Test unchanged",
+		"  ! # Test one line",
+		"  ! # Test tweaked",
 	}, "\n"))
 
 	-- Only what was changed in that commit. Not the ones before it, or on main.
@@ -1272,7 +1306,7 @@ test("match commits if one branch is behind, or has nothing in common", function
 	assert(commits:find("\n2 new\n") and commits:find("two.*one"), commits)
 	compare("ahead", "main")
 	commits = get_list("commits")
-	assert(commits:find("\n2 gone\n") and commits:find("- %x+ two"), commits)
+	assert(commits:find("\n2 gone\n") and commits:find("- %x+ Test two"), commits)
 	compare("ahead", "alone")
 	assert(get_list("commits"):find("no commits in common", 1, true), get_list("commits"))
 end)
