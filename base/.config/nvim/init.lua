@@ -102,7 +102,6 @@ map("x", "p", [["_dP]])
 -- More natural redo
 map("n", "U", "<C-r>")
 
-
 -- Easier command line navigation
 map("n", "<C-j>", function()
 	return vim.fn.wildmenumode() == 1 and "<C-n>" or "<Down>"
@@ -189,8 +188,7 @@ vim.api.nvim_create_autocmd({ "WinLeave", "BufLeave" }, {
 local default_guicursor = vim.o.guicursor
 vim.api.nvim_create_autocmd("TermEnter", {
 	callback = function()
-		vim.o.guicursor =
-			"n-v-c-sm:block,i-ci-ve:ver25-blinkwait300-blinkoff200-blinkon250-Cursor/lCursor,r-cr-o:hor20"
+		vim.o.guicursor = "n-v-c-sm:block,i-ci-ve:ver25-blinkwait300-blinkoff200-blinkon250-Cursor/lCursor,r-cr-o:hor20"
 	end,
 })
 vim.api.nvim_create_autocmd("TermLeave", {
@@ -715,6 +713,10 @@ local custom_plugins = {
 
 	statusline = function(statusline)
 		statusline.setup()
+	end,
+
+	bufinfo = function(bufinfo)
+		map("n", "<leader>i", bufinfo.show, { desc = "Buffer [I]nfo" })
 	end,
 
 	tabline = function(tabline)
