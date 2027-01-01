@@ -46,8 +46,9 @@ vim.schedule(function()
 end)
 
 -- Enable the new UI and hide the command line when not in use
--- require("vim._core.ui2").enable()
--- vim.o.cmdheight = 0
+require("vim._core.ui2").enable({})
+vim.o.cmdheight = 0
+vim.o.cedit = "<C-o>" -- Easier edit key binding
 
 -- [[ Keymaps ]] --
 local map = vim.keymap.set
@@ -101,6 +102,16 @@ map("x", "p", [["_dP]])
 -- More natural redo
 map("n", "U", "<C-r>")
 
+
+-- Easier command line navigation
+map("n", "<C-j>", function()
+	return vim.fn.wildmenumode() == 1 and "<C-n>" or "<Down>"
+end, { expr = true })
+map("c", "<C-k>", function()
+	return vim.fn.wildmenumode() == 1 and "<C-p>" or "<Up>"
+end, { expr = true })
+
+-- Easier sourcing of files
 map("n", "<leader>rs", "<cmd>source %<CR>", { desc = "Source this file" })
 
 -- Window resizing mode: hjkl resize (HJKL by 20), any other key exits
@@ -712,6 +723,9 @@ local custom_plugins = {
 		map("n", "<leader>th", tabline.open_prev_buffer, { desc = "[T]ab Prev" })
 		map("n", "<leader>tj", tabline.jump_mode, { desc = "[T]ab [J]ump Mode" })
 		map("n", "<leader>;", tabline.jump_mode, { desc = "[T]ab [J]ump Mode" })
+
+		map("n", "<leader>fl", tabline.open_next_buffer, { desc = "[T]ab Next" })
+		map("n", "<leader>fh", tabline.open_prev_buffer, { desc = "[T]ab Prev" })
 	end,
 
 	projects = function(projects)

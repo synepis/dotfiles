@@ -78,6 +78,15 @@ local function get_mode(is_small)
 	end
 end
 
+-- Macro recording information
+local function get_recording()
+	local register = vim.fn.reg_recording()
+	if register == "" then
+		return ""
+	end
+	return "%#StatusRecording# REC @" .. register .. " %*"
+end
+
 local function get_git_branch()
 	local branch = vim.b.git_branch
 	if not branch or branch == "" then
@@ -288,14 +297,17 @@ _G.create_status_line = function(winid)
 
 		local parts = {
 			get_mode(is_small),
+			get_recording(),
 			get_git_branch(),
 			" ",
 			get_file_icon(),
 			" ",
+			"%<", -- In a narrow window, cut off the path instead of the mode and recording
 			get_file_path(is_small),
 			" %m", -- Modified flag [+]
 			" ",
 			"%=", -- Right-alignment separator
+			"%S ", -- Pending keys, like 2d (needs 'showcmdloc', see setup)
 			get_diagnostics(bufnr),
 			get_lsp_status(bufnr, is_small),
 			"%#StatusGeneralSection#",
@@ -318,6 +330,8 @@ local function setup_highlight_groups()
 	vim.api.nvim_set_hl(0, "StatusModeTerminal", { fg = "#1e1e2e", bg = "#94e2d5", bold = true })
 	vim.api.nvim_set_hl(0, "StatusModePending", { fg = "#1e1e2e", bg = "#b4befe", bold = true })
 
+	vim.api.nvim_set_hl(0, "StatusRecording", { fg = "#1e1e2e", bg = "#eba0ac", bold = true })
+
 	-- Non-filename section colors
 	vim.api.nvim_set_hl(0, "StatusGeneralSection", { fg = "#8a8a9b", bg = "#363646", bold = false })
 
@@ -326,6 +340,13 @@ local function setup_highlight_groups()
 	vim.api.nvim_set_hl(0, "StatusDiagWarn", { fg = "#f9e2af", bg = "#363646" })
 	vim.api.nvim_set_hl(0, "StatusDiagInfo", { fg = "#89dceb", bg = "#363646" })
 	vim.api.nvim_set_hl(0, "StatusDiagHint", { fg = "#b4befe", bg = "#363646" })
+end
+
+local function setup_recording_autocommands()
+	vim.api.nvim_create_autocmd({ "RecordingEnter", "RecordingLeave" }, {
+		group = vim.api.nvim_create_augroup("NativeStatusRecording", { clear = true }),
+		callback = request_redraw,
+	})
 end
 
 local function setup_git_branch_autocommand()
@@ -351,6 +372,9 @@ function M.setup()
 	setup_modes_map()
 	setup_git_branch_autocommand()
 	setup_lsp_autocommands()
+	setup_recording_autocommands()
+	vim.opt.showcmdloc = "statusline"
+    vim.opt.laststatus = 3
 	vim.opt.statusline = "%!v:lua.create_status_line(g:statusline_winid)"
 end
 
