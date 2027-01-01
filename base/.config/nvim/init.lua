@@ -102,7 +102,6 @@ map("x", "p", [["_dP]])
 -- More natural redo
 map("n", "U", "<C-r>")
 
-
 -- Easier command line navigation
 map("n", "<C-j>", function()
 	return vim.fn.wildmenumode() == 1 and "<C-n>" or "<Down>"
@@ -714,6 +713,10 @@ local custom_plugins = {
 
 	statusline = function(statusline)
 		statusline.setup()
+	end,
+
+	bufinfo = function(bufinfo)
+		map("n", "<leader>i", bufinfo.show, { desc = "Buffer [I]nfo" })
 	end,
 
 	tabline = function(tabline)
